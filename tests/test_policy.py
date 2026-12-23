@@ -1,0 +1,18 @@
+import unittest, tempfile, pathlib, os, importlib.util
+s=importlib.util.spec_from_file_location('h',pathlib.Path(__file__).resolve().parents[1]/'harness.py'); h=importlib.util.module_from_spec(s);s.loader.exec_module(h)
+class Policy(unittest.TestCase):
+ def test_paths(self):
+  for p in ('../x','a/../../x','/tmp/x','C:\\x','a//b','.env','X.COOKIE','config.json','a/*'):
+   with self.assertRaises(h.Fail): h.check_path(p)
+ def test_content(self):
+  with self.assertRaises(h.Fail): h.check_text('api_key = "FAKE-SENTINEL-123456"')
+ def test_hardlink(self):
+  with tempfile.TemporaryDirectory() as d:
+   r=os.open(d,os.O_RDONLY|os.O_DIRECTORY); p=pathlib.Path(d); (p/'a.txt').write_text('ok');os.link(p/'a.txt',p/'b.txt')
+   with self.assertRaises(h.Fail): h.read_text(r,'a.txt')
+   os.close(r)
+ def test_publish_exclusive(self):
+  with tempfile.TemporaryDirectory() as d:
+   r=os.open(d,os.O_RDONLY|os.O_DIRECTORY);h.publish_plan(r,'x.md','# ok')
+   with self.assertRaises(FileExistsError): h.publish_plan(r,'x.md','# bad')
+   self.assertEqual((pathlib.Path(d)/'x.md').read_text(),'# ok');os.close(r)

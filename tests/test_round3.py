@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from offline import fixture_tmp_owner
 
 spec=importlib.util.spec_from_file_location('h3',Path(__file__).resolve().parents[1]/'harness.py')
 h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
@@ -40,7 +41,7 @@ class Round3(unittest.TestCase):
     self.assertEqual(caught.exception.code,"DENIED")
    finally:os.close(fd)
  def test_home_fixture(self):
-  with tempfile.TemporaryDirectory() as d:
+  with tempfile.TemporaryDirectory() as d, fixture_tmp_owner():
    base=Path(d)/'.config'/'gemini-web2api';base.mkdir(parents=True)
    (base/'config.json').write_text('{"api_keys":["FAKE-KEY-123"]}')
    (base/'config.json').chmod(0o600)

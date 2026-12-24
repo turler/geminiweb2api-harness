@@ -23,6 +23,22 @@ def tool(cid='a', name='read', **args):
 def batch(*calls):
     return choice(list(calls))
 
+def fixture_tmp_owner():
+    # A user namespace can map the root-owned sticky /tmp to nobody.
+    # Model its normal owner only for that directory, never for fixture files.
+    tmp = os.stat('/tmp')
+    if tmp.st_uid != 65534 or not tmp.st_mode & stat.S_ISVTX:
+        return contextlib.nullcontext()
+    fstat = os.fstat
+    def metadata(fd):
+        result = fstat(fd)
+        if os.path.samestat(tmp, result):
+            fields = list(result)
+            fields[stat.ST_UID] = 0
+            return os.stat_result(fields)
+        return result
+    return patch.object(os, 'fstat', metadata)
+
 def snapshot(root):
     result = {}
     def visit(p):
@@ -75,6 +91,16 @@ class Offline(unittest.TestCase):
         self.forbidden=set()
         self.stack=contextlib.ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(fixture_tmp_owner())
+        # Model /tmp on the root filesystem in sandboxes with a private tmp mount.
+        # Keep nested mounts and explicit mountinfo fixtures visible.
+        mounts=h.verified_mounts()
+        if self.base.parent == Path('/tmp') and '/tmp' in mounts:
+            verified=h.verified_mounts
+            def fixture_mounts():
+                current=verified()
+                return tuple(m for m in current if m!='/tmp') if current==mounts else current
+            self.stack.enter_context(patch.object(h,'verified_mounts',fixture_mounts))
         self.stack.enter_context(patch.object(h.pwd,'getpwuid',return_value=SimpleNamespace(pw_dir=str(self.home))))
         self.stack.enter_context(patch.dict(os.environ,HOME=str(self.base/'decoy'),GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null'))
         self.stack.enter_context(patch('socket.socket.connect',side_effect=AssertionError('network')))
@@ -93,7 +119,7 @@ class Offline(unittest.TestCase):
         self.git('add','.')
         self.git('commit','-qm',subject)
 
-    def observe(self, replies, reason, posts, *, catalog=None, output=None, root=None, published=False, pre=False, hook=None):
+    def observe(self, replies, reason, posts, *, catalog=None, output=None, root=None, published=False, pre=False, hook=None, mode=None):
         self.run_no+=1
         self.out=self.base/('out'+str(self.run_no))
         self.out.mkdir()
@@ -103,13 +129,14 @@ class Offline(unittest.TestCase):
         self.cfg.chmod(0o600)
         before=snapshot(self.tree)
         self.raw=[]; self.paths=[]; self.attempts=[]; self.children=[]; self.requests=[]; self.tmps=[]
+        self.timeouts=[]
         queue=list(catalog if catalog is not None else [CATALOG])+list(replies)
         case=self
         class Connection:
             def __init__(self,host,port,timeout):
                 case.assertEqual((host,port),('127.0.0.1',18630))
                 case.assertTrue(0<timeout<=5)
-                self.sock=SimpleNamespace(settimeout=lambda x:None)
+                self.sock=SimpleNamespace(settimeout=case.timeouts.append)
             def connect(self): pass
             def close(self): pass
             def request(self,method,endpoint,body,headers):
@@ -171,7 +198,9 @@ class Offline(unittest.TestCase):
                             contextlib.redirect_stdout(stdout),contextlib.redirect_stderr(stderr)):
                 s.enter_context(patcher)
             if hook: hook(s)
-            rc=h.main(['--worktree',str(root or self.tree),'--output',str(self.plan),'--spec',str(self.spec)])
+            argv=['--worktree',str(root or self.tree),'--output',str(self.plan),'--spec',str(self.spec)]
+            if mode: argv.extend(['--mode',mode])
+            rc=h.main(argv)
         self.assertEqual(set(os.listdir('/proc/self/fd')),fds)
         self.assertEqual(before,snapshot(self.tree))
         self.assertFalse(self.forbidden.intersection(self.paths))

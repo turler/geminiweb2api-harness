@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location('h2', Path(__file__).resolve().parents[1] / 'harness.py')
 h = importlib.util.module_from_spec(spec)
@@ -144,23 +144,36 @@ class Round2(unittest.TestCase):
             finally: os.close(fd)
 
     def test_http_slow_drip_deadline(self):
-        server=socket.socket(); server.bind(('127.0.0.1',0)); server.listen(1)
-        port=server.getsockname()[1]; done=threading.Event()
-        def serve():
-            try:
-                conn,_=server.accept()
-                with conn:
+        try:
+            server=self.enterContext(socket.socket())
+            server.bind(('127.0.0.1',0))
+            server.listen(1)
+        except PermissionError:
+            # No loopback in some sandboxes. HTTPResponse still blocks on real reads.
+            reader,writer=os.pipe()
+            client=Mock()
+            client.makefile.return_value=self.enterContext(os.fdopen(reader,'rb'))
+            self.enterContext(patch.object(h.http.client.HTTPConnection,'connect',lambda c:setattr(c,'sock',client)))
+            def output():
+                return os.fdopen(writer,'wb',buffering=0)
+        else:
+            self.enterContext(patch.object(h,'PORT',server.getsockname()[1]))
+            def output():
+                with server.accept()[0] as conn:
                     conn.recv(4096)
-                    conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n')
-                    while not done.is_set():
-                        try: conn.sendall(b'x')
-                        except OSError: break
-                        time.sleep(.025)
-            finally: server.close()
+                    return conn.makefile('wb',buffering=0)
+        done=threading.Event()
+        def serve():
+            with output() as conn:
+                conn.write(b'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n')
+                for _ in range(60):
+                    if done.wait(.025): break
+                    try: conn.write(b'x')
+                    except OSError: break
         t=threading.Thread(target=serve,daemon=True);t.start()
         begun=time.monotonic()
         try:
-            with patch.object(h,'PORT',port),h.absolute_alarm(begun+.15),self.assertRaises(h.Fail) as caught:
+            with h.absolute_alarm(begun+.15),self.assertRaises(h.Fail) as caught:
                 h.request_json('GET','/v1/models','FAKE-KEY',timeout=1)
             self.assertEqual(caught.exception.code,'TIMEOUT')
             self.assertLess(time.monotonic()-begun,1)

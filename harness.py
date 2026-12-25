@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only, single-file planning harness. Python 3.11+, Linux/WSL."""
 import argparse
+import bisect
 import contextlib
 import datetime
 import difflib
@@ -305,13 +306,336 @@ def example_labels(view):
                 allowed.add(start+LABEL.search(body).start())
     return allowed
 
+# ---- Labels in source code ----
+# In a code file a label usually introduces a type, a call or a variable. Literals can
+# only be quoted strings, comments or numbers, so those are what gets judged. Everything
+# that is not recognized stays denied. Config, data, docs, shell, SQL and HTML never come here.
+JS_EXT=('.js','.jsx','.ts','.tsx')
+CODE_EXT=JS_EXT+('.py','.go','.rs','.java','.kt')
+TEST_PATH=re.compile(
+    r'(?:^|/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|e2e|testdata)/|'
+    r'(?:^|/)(?:test_[^/]*|conftest)\.py$|[._-](?:test|spec|e2e)\.\w+$',re.I)
+def is_source(path): return path.lower().endswith(CODE_EXT)
+
+LABEL_WORD=re.compile(LABEL_NAME,re.I)
+QUOTED=r'"(?:[^"\\\n]|\\.)*+"|' r"'(?:[^'\\\n]|\\.)*+'"
+# An unterminated block swallows the rest of the file, which then gets the strict rule.
+BLOCK_COMMENT=r'//[^\n]*+|/\*.*?(?:\*/|\Z)'
+JS_REGEX=(r'(?:(?<=[(,=:\[!&|?{};])|(?<=[(,=:\[!&|?{};] ))/(?![/*])'
+          r'(?:\\.|\[(?:\\.|[^\]\\\n]){0,200}\]|[^/\\\[\n]){1,300}/[a-z]*')
+
+# One level of nesting inside ${...}. Anything deeper falls back to the next backtick.
+TEMPLATE=(r'`(?:[^`\\$]|\\.|\$\{(?:[^{}`"\'\\]|'+QUOTED+r'|`(?:[^`\\]|\\.)*+`|\{[^{}`]*+\})*+\}|\$)*+(?:`|\Z)|')
+
+@functools.lru_cache(maxsize=None)
+def lexers(ext):
+    """(comments and literals only, every token) for one language."""
+    if ext=='.py':
+        comment=r'\#[^\n]*+'
+        literal=(r'(?:(?<!\w)(?i:[rbfu]{1,2}))?(?:"""(?:[^\\]|\\.)*?(?:"""|\Z)|'
+                 r"'''(?:[^\\]|\\.)*?(?:'''|\Z)|"+QUOTED+')')
+    elif ext=='.rs':
+        comment=BLOCK_COMMENT
+        literal=(r'(?<!\w)b?r(?P<hash>\#*)".*?(?:"(?P=hash)|\Z)|"(?:[^"\\]|\\.)*+(?:"|\Z)|'
+                 r"'(?:[^'\\\n]|\\[^\n]{1,10}?)'")
+    else:
+        comment=BLOCK_COMMENT
+        literal=(r'"""(?:[^\\]|\\.)*?(?:"""|\Z)|' if ext in ('.java','.kt') else TEMPLATE if ext in JS_EXT else r'`[^`]*+(?:`|\Z)|')+QUOTED
+    spans=rf'(?P<comment>{comment})|(?P<str>{literal})'
+    if ext in JS_EXT: spans+=rf'|(?P<regex>{JS_REGEX})'
+    rest=(r"|(?P<life>'[a-z_]\w*)" if ext=='.rs' else '')+(
+        r'|(?P<word>[^\W\d][\w$]*|\$[\w$]*)|(?P<num>\d[\w.]*)|(?P<nl>\n)|(?P<ws>[^\S\n]+)|'
+        r'(?P<op>=>|->|::|&&|\|\||\?\?|===?|!==?|.)')
+    return re.compile(spans,re.S),re.compile(spans+rest,re.S)
+
+def wordy(word):
+    """Shaped like a name or a word, not like a generated value."""
+    parts=re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+',word)
+    letters=sum(map(len,parts))
+    if len(word)>64 or len(re.findall(r'\d+',word))>1 or sum(c.isdigit() for c in word)>4: return False
+    if any(len(p)>20 or len(p)>5 and not re.search('[aeiouy]',p,re.I) for p in parts): return False
+    # Random case changes make short parts: kJxQwPz.
+    return letters<8 or (sum(len(p)==1 for p in parts)<=1
+                         and letters/len(parts)>=(2 if letters<12 else 2.5 if letters<16 else 3))
+
+def plain(text):
+    return (len(text)<=80 and all(map(wordy,re.findall(r'[^\W_]+',text)))
+            and not (re.search(r'\d',text) and re.search(r'[$!@#%^&*+=]',text)))
+
+def quiet(comment):
+    """No generated value in a comment next to a label."""
+    return all(wordy(w) for w in re.findall(r'[^\W_]+',comment) if len(w)>=8)
+
+def segments(text): return [x.lower() for x in re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+',text)]
+
+TYPE_WORDS=frozenset('string str text number int integer bool boolean bytes object null none undefined any unknown'.split())
+# Fixed option names and masks that can never be a credential.
+SAFE_LITERAL=re.compile(
+    r'include|omit|same-origin|true|false|string|text|number|boolean|null|none|undefined|required|optional|hidden|'
+    r'\*{3,}|[\[<(]?redacted[\])>]?',re.I)
+# Names of tokens and cookies, such as "access_token". Every part must come from here.
+NAME_PARTS=frozenset('access auth refresh session csrf xsrf share user bearer jwt id token tokens cookie cookies key name header app storage'.split())
+FAKE_PARTS=frozenset('test tests testing fake dummy mock example placeholder password passwd secret changeme wrong invalid expired bogus foo bar demo stub fixture'.split())
+# Fields that hold the value of the object they sit in: password: {default: "..."}.
+VALUE_FIELD=re.compile(r'val|default|inner|raw|data|content|pass|pwd|pin|phrase|hash|salt|sign|auth',re.I)
+LOOKUP=re.compile(r'(?:get|has|t|i18n|env|environ|getenv|get_env|env_var|var|getItem|header|headers|cookies|params|query|body|args|searchParams|watch)$|\w*(?:Header|Param|Cookie|Env)$')
+
+def literal_ok(body,label,test,lookup=False,prop=False):
+    """body is the text between the quotes. False means it may be a credential."""
+    if not body: return True
+    if '\\' in body: return False
+    # Interpolated names carry no literal. Whatever is left is judged as usual.
+    rest=re.sub(r'''\$?\{((?:[\w.$?!()\[\]:, |&+*/-]|""|'')*)\}''',lambda m:' ' if plain(m[1]) else m[0],body)
+    if not re.search(r'\w',rest): return len(rest.strip())<=3 or not re.search(r'[^\s:/.,_|=&?#-]',rest)
+    if not plain(rest) or '{' in rest: return False
+    if SAFE_LITERAL.fullmatch(body): return True
+    parts=segments(rest)
+    # snake, kebab, camelCase or CAPS, each part pronounceable or short. Random letters rarely are.
+    name=(all(re.fullmatch(r'(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]+)?',w) for w in re.split(r'[ ._:/-]',rest))
+          and all(len(p)<4 or re.search('[aeiouy]',p) for p in parts))
+    if name and set(parts)<=NAME_PARTS and body!=body.upper() and not re.search('pass|secret|cred',label,re.I): return True
+    bare=name and ' ' not in rest.strip() and not re.search('[A-Z]{16}',body)
+    if bare and (lookup or prop): return True
+    if bare and label=='key' and not re.search('secret|passw|cred|token',body,re.I): return True
+    if label=='key' and body=='password': return True  # A form field name.
+    # Interface text: letters only, and either accented or naming its own field.
+    if (re.fullmatch(r"(?:[^\W\d_]|[ .,!?'’…:()/-])+(?:(?<=[ (])\d{1,2}(?=[ .,)]|$)(?:[^\W\d_]|[ .,!?'’…:()/-])*)?",body)
+        and (not body.isascii() or LABEL_WORD.search(body) and (' ' in body.strip() or body.istitle()))): return True
+    chunks=re.split(r'[ ._-]+',body)
+    return bool(test and len(body)<=40 and set(parts)&FAKE_PARTS
+                and all(re.fullmatch(r'[A-Za-z]{1,12}\d{0,4}|\d{1,4}',c) for c in chunks))
+
+def ordinary(body):
+    """Any string inside a function body, unless it is escaped or looks generated."""
+    body=re.sub(r'\\[nrt"\'/]',' ',body)
+    return '\\' not in body and all(map(plain,re.findall(r'\S+',body)))
+
+def literal_body(token):
+    body=re.sub(r'^\w*#*','',token).rstrip('#')
+    quote=body[:3] if body[:3] in ('"""',"'''") else body[:1]
+    if len(body)<2*len(quote) or not body.endswith(quote): return '\\'  # Unterminated, never accepted.
+    return body[len(quote):-len(quote)]
+
+KEYWORDS=frozenset(('await async new typeof keyof readonly as is in not and or if else lambda for return yield mut dyn impl '
+    'const let var instanceof satisfies void unique ref match move unsafe from func fn function class extends where static delete throw').split())
+BLOCKS=frozenset('if else match when switch unsafe loop try func fn function class struct interface'.split())
+CONTINUES=frozenset(('+','|','||','&&','&','?','??',':','.','%','=','==','===','::','->','=>','*'))
+CLOSING={')':'(',']':'[','}':'{'}
+
+def value_ok(view,start,label,ext,test,budget,arguments=False):
+    """Walk the expression at start. True when no part of it can be a literal credential."""
+    stack=[]            # (bracket, word before it)
+    words=[]            # operands seen at depth 0, for the single-operand rule
+    prev=before=None    # last two significant tokens as (kind, text, end)
+    seen=set()
+    numbers=0
+    broke=in_function=False
+    joined=''
+    def done():
+        if arguments or len(words)!=1: return True
+        kind,text=words[0]
+        if kind=='num': return len(text)<=3 or label=='tokens'
+        # hunter2 in misread prose looks like a name. Known names and types may carry digits.
+        return kind!='word' or not re.search(r'\d',text) or bool(
+            LABEL_WORD.search(text) or re.fullmatch(r'[iuf](?:8|16|32|64|128)|U?[iI]nt\d+(?:Array)?',text))
+    for count,m in enumerate(lexers(ext)[1].finditer(view,start)):
+        budget[0]-=1
+        if count>3000 or budget[0]<0: return False
+        kind,text=m.lastgroup,m[0]
+        if kind=='comment' and not quiet(text): return False
+        if kind in ('ws','comment','life'): continue
+        operand=prev is not None and (prev[0] in ('word','str','num','regex') or prev[1] in (')',']','}'))
+        if kind=='nl':
+            if stack: continue
+            if operand or ext=='.py' and prev and prev[1]==':': broke=True
+            continue
+        if broke:
+            if not (kind=='str' or text in CONTINUES or text=='<' and view[m.end():m.end()+1]=='/'): return done()
+            broke=False
+        if not stack and ext in ('.jsx','.tsx') and prev and (prev[0]=='str' or prev[1]=='}'):
+            # The end of a JSX attribute value.
+            if kind=='word' and text not in KEYWORDS or text in ('>','/'): return done()
+        if text in ('<','/') and view[m.end():m.end()+1]==('/' if text=='<' else '>'): return False  # JSX text.
+        if kind=='word':
+            if not wordy(text): return False
+            # Two plain words in a row are prose, not an expression.
+            if (not stack and prev and prev[0]=='word' and not {prev[1],text}&KEYWORDS): return False
+            seen.add(text)
+        elif kind=='num':
+            numbers+=1
+            if not stack and label=='tokens' and re.fullmatch(r'[\d_]{1,11}',text): pass  # A count.
+            elif numbers>8 and not in_function or not re.fullmatch(
+                    r'\d{1,6}(?:_\d{3})*(?:\.\d{1,6})?(?:[iuf]\d+|usize|n)?|0x[0-9a-fA-F]{1,2}',text): return False
+        elif kind=='str':
+            opened=prev is not None and stack and prev[1] in '(['
+            lookup=bool(opened and stack[-1][1] and LOOKUP.match(stack[-1][1]))
+            compared=prev and prev[1] in ('==','===','!=','!==')
+            # sign({role: "admin"}) or mode === "dev". A plain map such as {alice: "..."} may hold credentials.
+            prop=bool((prev and prev[1] in (':','=') and any(b=='(' for b,_ in stack) or compared)
+                      and before and before[0] in ('word','str') and not LABEL_WORD.search(before[1])
+                      and not VALUE_FIELD.search(before[1]))
+            body=literal_body(text)
+            # A function is not a value, but what it returns is.
+            local=(in_function and prev[1] not in ('return','=>','{','||','??','?')
+                   and before[1]!='return' and ordinary(body))
+            if not (local or literal_ok(body,label,test,lookup,prop)
+                    or re.fullmatch(r'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})',body)): return False
+            # "abc123" + "def456": two harmless halves can be one secret.
+            if prev and (prev[0]=='str' or prev[1]=='+' and before and before[0]=='str'):
+                joined+=body
+                if not local and not literal_ok(joined,label,test,lookup,prop): return False
+            else: joined=body
+        elif kind=='regex':
+            if not re.search(r'\\[wdsSWDb.]|[\[(]',text) or not plain(re.sub(r'[^\w]',' ',text)): return False
+        elif text in ('(','[','{') or (text=='<' and prev and prev[0]=='word' and prev[2]==m.start()
+                                       and view[m.end():m.end()+1] not in (' ','/','=')):  # Vec<u8>
+            if (text=='{' and not stack and operand and prev[2]!=m.start() and not prev[1][:1].isupper()
+                and not seen&BLOCKS and ext not in ('.java','.kt')): return done()
+            if text=='{' and prev and prev[1]=='=>' and not stack and ext in JS_EXT: in_function=True
+            stack.append((text,prev[1] if prev and prev[0]=='word' else None))
+        elif text in CLOSING:
+            while stack and stack[-1][0]=='<': stack.pop()
+            if not stack: return done()
+            if stack.pop()[0]!=CLOSING[text]: return False
+            if not stack: in_function=False
+        elif text=='!' and operand and prev[2]==m.start(): continue  # token! in TypeScript.
+        elif text in '/^' and prev is None: return False
+        elif (text=='-' and not stack and operand and prev[2]==m.start()
+              and view[m.end():m.end()+1].isalpha()): return False  # kebab-case prose, not a subtraction.
+        elif text=='>' and stack and stack[-1][0]=='<': stack.pop()
+        elif text in ',;' and not stack:
+            if text==';' or not arguments: return done()
+        elif text in '"\'`' and not view[m.end():].strip(): return done()  # A search for: token: "
+        elif not re.fullmatch(r'[=\-:&|?!<>.,;+*/%^~]+',text) and not (text=='#' and ext!='.py' or text=='@' and ext=='.py' and stack):
+            return False
+        if not stack and kind in ('word','str','num','regex'): words.append((kind,text))
+        before,prev=prev,(kind,text,m.end())
+    return not stack and done()
+
+# A bound parameter or interpolated name inside a string: $1, ?, %s, {}, {token}, ${row.token}.
+PLACEHOLDER=re.compile(
+    r"""(?:\.{3}|…|\*{3,})(?!\w)|(?P<args>\{(?::[?#]*)?\}|%[sdvrq])(?=$|[^\w])|(?:\$\d{1,2}|\?|%\([a-z_]+\)s|\$?\{(?P<name>[A-Za-z_][\w.$?!()\[\]]*)(?::[?#]*)?\})(?=$|[^\w])""")
+REGEX_VALUE=re.compile(r'\(*(?:\?[:=!])?(?:\[\^?[^\]\n]{1,16}\]|\\{1,2}[wdsSWDb]|\.)(?:[*+?]|\{\d)')
+PROSE_START=frozenset('the a an optional required whether if used must should your this that when which not no'.split())
+
+def prose_ok(line,label):
+    """A sentence about the field, as in a docstring. Any unusual word denies it."""
+    words=line.split()
+    if line.strip(' ,;|*/.').lower() in TYPE_WORDS: return True
+    glue=PROSE_START.union('to of is are be by with from or and in on never only'.split())
+    sentence=(len(words)>=3 and words[0].lower() in PROSE_START or len(words)>=(2 if label=='key' else 5)
+              and (label=='key' or any(w.lower() in glue for w in words)))
+    return (sentence and
+            all(re.fullmatch(r"""[("'`]*[^\W\d_]+(?:['’/-][^\W\d_]+)*[)"'`.,:;!?]*|-|\*/""",w) and wordy(w) for w in words))
+
+def code_labels(view,path):
+    """Offsets of labels in source code whose value cannot be a literal credential."""
+    ext=os.path.splitext(path)[1].lower()
+    if not is_source(path): return set()
+    spans=[(m.start(),m.end(),m['comment'] is not None) for m in lexers(ext)[0].finditer(view)]
+    starts=[s[0] for s in spans]
+    test=bool(TEST_PATH.search(path))
+    inline=view.find('#[cfg(test)]') if ext=='.rs' else -1
+    allowed=set()
+    budget=[300000]  # Tokens for the whole text. When spent, the remaining labels stay denied.
+    def judge(m):
+        at,value=m.start(),m.end()
+        label=LABEL_WORD.match(view,at)
+        name,label=label.end(),label[0].lower()
+        fixture=test or 0<=inline<at
+        if '\n' in view[name:value]:  # case "token": and for token in tokens: open a block.
+            line=view[view.rfind('\n',0,at)+1:at]
+            if (re.match(r'[ \t]*(?:for|if|elif|while|with)\b' if ext=='.py' else r'[ \t]*case[ \t]+["\'`\w.-]*$',line)
+                and view[name:value].strip(' \t\r\n"\'`')==':'): return True
+        i=bisect.bisect_right(starts,at)-1
+        if i<0 or at>=spans[i][1]:
+            # Not an identifier: ACCESS-KEY: value, X-Token: value.
+            if re.search(r'[ -]',label) or re.search(r'\w-\w*$',view[max(0,at-40):at]) and view[value]!='{': return False
+            return value_ok(view,value,label,ext,fixture,budget)
+        _,end,comment=spans[i]
+        close=end if comment else end-1
+        if comment: return value<close and prose_ok(re.split(r'\n|\*/',view[value:close],maxsplit=1)[0],label)
+        if not view[name:close].strip(): return value>end and value_ok(view,value,label,ext,fixture,budget)  # A quoted key.
+        if value>close: return False
+        rest=view[value:close]
+        if not rest.strip(' \t\'"'):  # Only the label. The value may be concatenated to it.
+            tail=re.compile(r'\s*').match(view,end)
+            after=view[tail.end():tail.end()+1]
+            return (after in ('',*',;)]}:') or '\n' in tail[0] and after not in tuple('+%."\'`\\|&?/#')
+                    or value_ok(view,end,label,ext,fixture,budget))
+        hole=PLACEHOLDER.match(rest)
+        if hole:
+            if hole['name']: return plain(hole['name']) and not re.fullmatch(r'[a-z]+\d+',hole['name'])
+            return not hole['args'] or value_ok(view,end,label,ext,fixture,budget,arguments=True)
+        return bool(REGEX_VALUE.match(rest)) or prose_ok(rest.split('\n',1)[0],label)
+    def noted(m):
+        # apiKey: string, // the old value. The walk stops at the comma, before the comment.
+        stop=view.find('\n',m.end(),m.end()+2000)
+        if stop<0: stop=m.end()+2000
+        for i in range(bisect.bisect_left(starts,m.end()),len(spans)):
+            at,end,comment=spans[i]
+            if at>=stop: break
+            if comment: return quiet(view[at:end])
+        return True
+    for m in LABEL.finditer(view):
+        if judge(m) and noted(m): allowed.add(m.start())
+    return allowed
+
+def blanked(text): return re.sub(r'[^\n]',' ',text)
+
+def diff_labels(view):
+    """code_labels for each code file of a unified diff. Old and new sides are read separately."""
+    allowed=set()
+    for section in re.finditer(r'^diff --git .*\n(?:(?!diff --git ).*\n?)*',view,re.M):
+        lines=section[0].splitlines(keepends=True)
+        path=lines[0].rstrip().rpartition(' b/')[2]
+        if not is_source(path): continue
+        found=[]
+        for drop in '-+':
+            side,hunk=[],False
+            for line in lines:
+                head=HUNK.match(line)
+                hunk=hunk or bool(head)
+                if head: side.append(' '*head.end()+line[head.end():])
+                elif not hunk or line[0] in (drop,'\\'): side.append(blanked(line))
+                else: side.append(' '+line[1:] if line[0] in '-+' else line)
+            found.append(code_labels(''.join(side),path))
+        new,old=found
+        offset=0
+        for line in lines:
+            # A context line belongs to both sides, so both must accept it.
+            good=new if line[0]=='+' else old if line[0]=='-' else new&old
+            allowed|={section.start()+x for x in good if offset<=x<offset+len(line)}
+            offset+=len(line)
+    return allowed
+
+FENCE=re.compile(r'^[ \t]*```(\w+)[^\n]*\n(.*?)^[ \t]*```',re.M|re.S)
+FENCE_EXT={'ts':'.ts','typescript':'.ts','tsx':'.tsx','js':'.js','javascript':'.js','jsx':'.jsx',
+           'py':'.py','python':'.py','rs':'.rs','rust':'.rs','go':'.go','java':'.java','kotlin':'.kt'}
+
+def quoted_code_labels(view):
+    """Final answers quote source in fences and `spans`. Prose keeps the strict rule."""
+    allowed=set()
+    prose=view
+    for m in FENCE.finditer(view):
+        prose=prose[:m.start()]+blanked(m[0])+prose[m.end():]
+        if m[1].lower() in FENCE_EXT:
+            allowed|={m.start(2)+x for x in code_labels(m[2],'x'+FENCE_EXT[m[1].lower()])}
+    for m in re.finditer(r'`([^`\n]+)`',prose):
+        allowed|={m.start(1)+x for x in code_labels(m[1],'x.ts')}
+    return allowed
+
 def label_denial(view,offset,layer):
     # A line number is only meaningful in the text as the caller sees it.
     return SensitiveData('LABEL',layer,view.count('\n',0,offset)+1 if layer==0 else None)
 
-def check_text(text,key=None,*,implementation=False):
+def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=True):
+    """path marks the whole text as a source file. code finds source inside other text.
+    labels=False keeps only the token, DSN and session-key rules."""
     if not isinstance(text,str): raise SensitiveData('TYPE',0)
-    view=text
+    if code is None:
+        code=(lambda v:code_labels(v,path)) if path else diff_labels if implementation else None
+    view=masked=text  # masked hides accepted source labels from the deeper layers.
     # Check JSON escapes even in malformed arguments. Bound both depth and work.
     for layer in range(5):
         if '\0' in view: raise SensitiveData('NUL',layer)
@@ -320,34 +644,59 @@ def check_text(text,key=None,*,implementation=False):
         if TOKEN.search(view): raise SensitiveData('TOKEN',layer)
         if key and split_key(key).search(view): raise SensitiveData('SESSION_KEY',layer)
         if TOKEN_PREFIX.search(view) and SPLIT_TOKEN.search(JOIN.sub('',view)): raise SensitiveData('SPLIT',layer)
-        examples=rust_keys=None
-        for match in LABEL.finditer(view):
-            if RUST_NON_VALUE.match(view,match.start()) or KEY_REFERENCE.match(view,match.start()): continue
-            if view.startswith('key:',match.start()):
+        examples=rust_keys=accepted=None
+        for match in LABEL.finditer(masked) if labels else ():
+            if RUST_NON_VALUE.match(masked,match.start()) or KEY_REFERENCE.match(masked,match.start()): continue
+            if masked.startswith('key:',match.start()):
                 if rust_keys is None:
                     rust_keys={m.start('key') for pattern in (RUST_KEY_PARAM, RUST_KEY_LINE, RUST_DEBUG_KEY)
-                               for m in pattern.finditer(view)}
+                               for m in pattern.finditer(masked)}
                 if match.start() in rust_keys: continue
-            if match.start() and QUOTED_LABEL.match(view,match.start()-1): continue
+            if match.start() and QUOTED_LABEL.match(masked,match.start()-1): continue
             start=match.end()
+            if start>=len(masked): continue
+            if code and layer==0 and not SAFE_VALUE.match(masked,start):
+                if accepted is None: accepted=code(view)
+                if match.start() in accepted: continue
             # Only unwrapping a JSON string can put its closing quote next to "".
-            if layer==0 and view.startswith('"""',start): raise label_denial(view,match.start(),layer)
-            if start<len(view) and not SAFE_VALUE.match(view,start):
+            if layer==0 and masked.startswith('"""',start): raise label_denial(masked,match.start(),layer)
+            if not SAFE_VALUE.match(masked,start):
                 if implementation:
-                    if examples is None: examples=example_labels(view)
+                    if examples is None: examples=example_labels(masked)
                     if match.start() in examples: continue
-                raise label_denial(view,match.start(),layer)
+                raise label_denial(masked,match.start(),layer)
         if '\\' not in view or not ESCAPE.search(view): break
         if layer==4: raise SensitiveData('ESCAPE_DEPTH',layer)
-        view=ESCAPE.sub(lambda m:chr(int(m[0][2:],16)) if len(m[0])==6 else m[0][1],view)
+        if accepted: masked=LABEL.sub(lambda m:'x'*(m.end()-m.start()) if m.start() in accepted else m[0],masked)
+        view,masked=(ESCAPE.sub(lambda m:chr(int(m[0][2:],16)) if len(m[0])==6 else m[0][1],v) for v in (view,masked))
     return text
 
-def check_values(value,key=None):
-    if isinstance(value,str): check_text(value,key)
+def check_values(value,key=None,labels=True):
+    if isinstance(value,str): check_text(value,key,labels=labels)
     elif isinstance(value,dict):
-        for k,v in value.items(): check_values(k,key);check_values(v,key)
+        for k,v in value.items(): check_values(k,key,labels);check_values(v,key,labels)
     elif isinstance(value,list):
-        for v in value: check_values(v,key)
+        for v in value: check_values(v,key,labels)
+
+RECORD=re.compile(r'"(?:text|query)"\s*:\s*("(?:[^"\\]|\\.)*+")')
+def without_cleared(value,cleared):
+    """Copy of value with accepted source lines emptied, also inside serialized tool records."""
+    def record(m):
+        try: known=json.loads(m[1]) in cleared
+        except ValueError: known=False
+        return '"text":""' if known else m[0]
+    if isinstance(value,str): return RECORD.sub(record,value)
+    if isinstance(value,list): return [without_cleared(v,cleared) for v in value]
+    if not isinstance(value,dict): return value
+    return {k:'' if k in ('text','query') and isinstance(v,str) and v in cleared else without_cleared(v,cleared)
+            for k,v in value.items()}
+
+def screen(value,key,cleared):
+    """Rescan outgoing data. Lines cleared as source in their own file, whole and in context,
+    skip only the label rule here, where that context is gone. Every other rule sees everything."""
+    if not cleared: return check_values(value,key)
+    check_values(value,key,labels=False)
+    check_values(without_cleared(value,cleared),key)
 
 def check_path(path, allow_root=False, file=False):
     if not isinstance(path,str) or not path or len(path.encode('utf-8','surrogatepass'))>512: raise Fail('DENIED')
@@ -440,8 +789,8 @@ def read_exact(fd,size):
         data.extend(part)
     return bytes(data)
 
-def checked_source(data,check_source):
-    try: return check_source(data.decode('utf-8'))
+def checked_source(data,check_source,path=None):
+    try: return check_source(data.decode('utf-8'),path=path)
     except UnicodeError: raise Fail('DENIED') from None
     except Fail as e:
         if e.code!='SENSITIVE_DATA': raise
@@ -459,7 +808,7 @@ def read_text(root,path,check_source=check_text,scan=None):
         data=read_exact(fd,before.st_size)
         after=os.fstat(fd)
         if before.st_nlink!=1 or after.st_nlink!=1 or len(data)>524288 or before.st_size!=after.st_size or before.st_mtime_ns!=after.st_mtime_ns or b'\0' in data: raise Fail('DENIED')
-        return checked_source(data,check_source)
+        return checked_source(data,check_source,path)
     finally: os.close(fd)
 
 def read_spec(path,key=None):
@@ -584,8 +933,11 @@ def validate_object(name,obj):
         if typ=='query' and ('\n' in v or '\r' in v): raise Fail('BAD_ARGS')
         out[k]=v
     if 'path' in out: check_path(out['path'],allow_root=name in ('list','grep','git_status'),file=name in ('read','git_diff'))
-    if 'query' in out: check_text(out['query'])
+    if 'query' in out: check_text(out['query'],path=QUERY_PATH)
     return out
+
+# A grep query is a fragment of source. It gets the same rules as a source file.
+QUERY_PATH='query.ts'
 
 def pack_result(records,offset,limit,cap,cursor='offset',extra=None,base=0):
     page=[]
@@ -809,14 +1161,14 @@ def git_maps(root):
         return mapping
     return fmt,parse(git_read(root,['ls-tree','-rz','HEAD']),True),parse(git_read(root,['ls-files','--stage','-z']))
 
-def blob(root,oid,check_source=check_text):
+def blob(root,oid,check_source=check_text,path=None):
     size=git_read(root,['cat-file','-s',oid],64)
     try: n=int(size)
     except ValueError: raise Fail('GIT_UNAVAILABLE') from None
     if not 0<=n<=524288: raise Fail('DENIED')
     data=git_read(root,['cat-file','blob',oid],524288)
     if len(data)!=n: raise Fail('GIT_UNAVAILABLE')
-    return checked_source(data,check_source)
+    return checked_source(data,check_source,path)
 
 
 def probe_disk(root,path):
@@ -858,11 +1210,11 @@ def git_diff(root,args,check_source=check_text):
     if head.get(p,()) is None or index.get(p,()) is None: raise Fail('GIT_UNSUPPORTED')
     if args['staged']:
         if p not in head and p not in index: raise Fail('NOT_FOUND')
-        left=blob(root,head[p][1],check_source) if p in head else ''
-        right=blob(root,index[p][1],check_source) if p in index else ''
+        left=blob(root,head[p][1],check_source,p) if p in head else ''
+        right=blob(root,index[p][1],check_source,p) if p in index else ''
     else:
         if p not in index and disk is None: raise Fail('NOT_FOUND')
-        left=blob(root,index[p][1],check_source) if p in index else ''
+        left=blob(root,index[p][1],check_source,p) if p in index else ''
         right=read_text(root,p,check_source) if disk else ''
     lines=difflib.unified_diff(left.splitlines(keepends=True),right.splitlines(keepends=True),fromfile='a',tofile='b',lineterm='')
     out=[]
@@ -1169,7 +1521,7 @@ def missing_sections(text,names):
 def valid_final(text,key=None,mode='plan',max_lines=None,contract=None):
     implement=mode=='implement'
     contract=contract or {}
-    if isinstance(text,str): check_text(text,key,implementation=implement)
+    if isinstance(text,str): check_text(text,key,implementation=implement,code=None if implement else quoted_code_labels)
     limit=contract.get('max_bytes',MODES[mode].final_bytes)
     if not isinstance(text,str) or not text.strip() or len(text.encode())>limit:
         raise InvalidFinal('SIZE',f'Final rỗng hoặc vượt {limit} byte.')
@@ -1282,9 +1634,10 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
     messages=[]
     def event(kind,**fields):
         if log: log_event(log,kind,session=sid,turn=stats['turn'],**fields)
-    def check_source(text):
+    cleared=set()  # Source lines and queries that passed the gate with their file type known.
+    def check_source(text,path=None):
         # Keep the session key out of tool arguments, logs and subprocesses.
-        return check_text(text,key)
+        return check_text(text,key,path=path)
     def safe_args(a):
         result={}
         for k,v in a.items():
@@ -1316,8 +1669,9 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
             require_time(end)
             check_budget(stats['bytes'],len(raw))
             if body:
-                check_values(body,key)
-                check_text(raw.decode(),key)
+                screen(body,key,cleared)
+                check_text(raw.decode(),key,labels=not cleared)
+                if cleared: check_text(enc(without_cleared(body,cleared)).decode(),key)
             t=time.monotonic()
             timeout=require_time(end)
             stats['retries']+=int(attempt==2)
@@ -1414,6 +1768,7 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                 event('context_error',index=number)  # The position only, never the name.
                 raise Fail('SPEC_INVALID',2) from None
             gathered.append(item)
+            if is_source(path): cleared.update(line['text'] for line in lines)
             evidence=True
         if gathered: intro.append(dict(role='user',content='BẰNG CHỨNG:\n'+'\n'.join(gathered)))
         # Without tools nothing can supply missing evidence, so every final would fail.
@@ -1485,15 +1840,18 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                     requested=len(response['choices'][0]['message']['tool_calls'])
                     calls=calls[:limits.calls-stats['calls']]
                     stage='tool_calls'
-                    check_values(calls,key)
                     parsed=[]
                     for c in calls:
                         try: obj=decode(c['function']['arguments'])
                         except Fail as e:
                             if e.code!='BAD_JSON': raise
                             obj=None
-                        check_values(obj,key)
+                        if isinstance(obj,dict) and isinstance(obj.get('query'),str):
+                            with contextlib.suppress(SensitiveData):
+                                cleared.add(check_text(obj['query'],key,path=QUERY_PATH))
                         parsed.append(obj)
+                    screen(calls,key,cleared)
+                    screen(parsed,key,cleared)
                     messages.append(dict(role='assistant',content=None,tool_calls=calls))
                     if len(enc(body))+1024*(1+len(calls))>POST_LIMIT: raise Fail('CONTEXT_LIMIT',4)
                     before=len(records)
@@ -1526,7 +1884,10 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                             rule,source_line=getattr(e,'rule',None),getattr(e,'source_line',None)
                             result=error_result(e.code,getattr(e,'line',None))
                         require_time(end)
-                        check_values(result,key)
+                        if name in ('read','grep','git_diff') and result.get('ok'):
+                            # These tools only return lines of files that passed check_source whole.
+                            cleared.update(x['text'] for x in result['data'] if is_source(x.get('path',a.get('path'))))
+                        screen(result,key,cleared)
                         result=append_result(body,c['id'],result,len(calls)-i-1)
                         data=result.get('data',[])
                         error=result.get('error',{}).get('code')

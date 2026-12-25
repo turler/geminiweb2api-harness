@@ -13,4 +13,5 @@ class Session(unittest.TestCase):
    self.assertIn('# Plan',out);self.assertEqual(bodies[1]['messages'][-1]['tool_call_id'],'c1');os.close(r)
  def test_duplicate_id(self):
   c={'id':'x','type':'function','function':{'name':'read','arguments':'{}'}}
-  with self.assertRaises(h.Fail):h.parse_choice({'model':h.MODELS[1],'choices':[{'index':0,'finish_reason':'tool_calls','message':{'role':'assistant','tool_calls':[c,c]}}]},h.MODELS[1],set())
+  calls=h.parse_choice({'model':h.MODELS[1],'choices':[{'index':0,'finish_reason':'tool_calls','message':{'role':'assistant','tool_calls':[c,c]}}]},h.MODELS[1],set())[2]
+  self.assertNotEqual(calls[0]['id'],calls[1]['id'])

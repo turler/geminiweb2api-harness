@@ -1,5 +1,5 @@
 """Synthetic T41 screening regression. No external checkout or service."""
-from offline import Offline, batch, choice, h, tool
+from offline import GOOD, Offline, batch, choice, h, tool
 
 
 def reply(line):
@@ -54,3 +54,38 @@ class T41(Offline):
                      'SENSITIVE_DATA', 1, mode='implement')
         self.assertEqual(self.events[-2]['stage'], 'tool_calls')
         self.assertEqual(self.events[-1]['calls'], 0)
+
+    def test_protocol_error_logs_shape_only(self):
+        bad = batch(tool('opaque'), tool('opaque'))
+        bad['choices'][0].update(index=1, finish_reason='weird-reason')
+        bad['choices'][0]['message']['content'] = 'ignored-text'
+        self.observe([bad, bad, bad], 'PROTOCOL', 3)
+        event = self.events[-2]
+        self.assertEqual({k: event[k] for k in ('finish', 'content', 'content_bytes', 'calls', 'duplicate_ids')},
+                         dict(finish='other', content='str', content_bytes=12, calls=2, duplicate_ids=1))
+        self.assertEqual(event['args_bytes'], len('{"path": "a.txt"}'))
+        for value in ('opaque', 'weird-reason', 'ignored-text'):
+            self.assertNotIn(value, str(self.events))
+        self.assertFalse((self.out/'p.md.raw.json').exists())
+
+    def test_debug_raw_keeps_first_rejected_response(self):
+        self.observe([batch(tool()), choice(text='draft one'), choice(text='draft two'), GOOD],
+                     'DONE', 4, flags=['--debug-raw'])
+        raw = self.out/'p.md.raw.json'
+        self.assertEqual(raw.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(h.decode(raw.read_bytes()), choice(text='draft one'))
+        self.assertEqual([e['raw'] for e in self.events if e['event'] == 'raw'], ['SAVED'])
+
+    def test_debug_raw_blocks_sensitive_response(self):
+        bad = batch(tool())
+        bad['choices'][0]['index'] = 1
+        for secret in ('password = "' + self.bait() + '"', self.key):
+            bad['choices'][0]['message']['content'] = secret
+            self.observe([bad, bad, bad], 'PROTOCOL', 3, flags=['--debug-raw'])
+            self.assertFalse((self.out/'p.md.raw.json').exists())
+            self.assertEqual([e['raw'] for e in self.events if e['event'] == 'raw'], ['BLOCKED'])
+
+    def test_stale_raw_file_blocks_output_name(self):
+        other = self.base/'other.md'
+        (self.base/'other.md.raw.json').write_text('old')
+        self.observe([], 'OUTPUT_EXISTS', 0, catalog=[], pre=True, output=other)

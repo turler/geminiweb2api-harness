@@ -2,6 +2,9 @@ import json
 from unittest.mock import patch
 from offline import Offline,h,MODEL,FINAL,GOOD,CATALOG,choice,call,batch,tool
 
+# The packed fallback turn answers with a call, so the original error stands.
+LATE=batch(tool('late'))
+
 class Protocol(Offline):
     def test_mixed_batch_and_bad_args(self):
         for raw in ('{}','[]','{"path":{}}','{"path":"x","path":"y"}','{"path":"a.txt","x":1}',
@@ -15,8 +18,8 @@ class Protocol(Offline):
     def test_invalid_envelope_before_execution(self):
         wrong=choice(text=FINAL)
         wrong['model']=h.MODELS[0]
-        cases=[wrong,batch(tool(),tool('bad id')),batch(tool(),tool()),batch(*[tool(str(i)) for i in range(5)]),
-               batch(call('a','read','x'*2049))]
+        self.observe([wrong],'PROTOCOL',1)
+        cases=[]
         for value in (None,False,0.0,1):
             b=batch(tool())
             if value is None: del b['choices'][0]['index']
@@ -27,12 +30,53 @@ class Protocol(Offline):
             b['choices'][0]['message']['tool_calls']=value
             cases.append(b)
         for b in cases:
-            self.observe([b],'PROTOCOL',1)
+            self.observe([b,b,b],'PROTOCOL',3)
             self.assertNotIn(self.tree/'a.txt',self.paths)
         for raw in (b'{"x":1,"x":2}',b'[[NaN]]',b'1e999',b'"\\ud800"',b'['*2000+b']'*2000):
             self.observe([raw],'BAD_JSON',1)
-        self.observe([batch(tool()),batch(tool('b'),tool())],'PROTOCOL',2)
+        bad=batch(tool('b'),call('c','read!','{}'))
+        self.observe([batch(tool()),bad,bad,bad,LATE],'PROTOCOL',5)
         self.assertEqual(self.paths.count(self.tree/'a.txt'),1)
+
+    def test_normalized_envelopes_execute(self):
+        for b,ran in ((batch(tool(),tool('bad id','list')),2),(batch(tool(),tool(name='list')),2),
+                      (batch(*[tool(str(i),path='a.txt',limit=i+1) for i in range(5)]),5),
+                      (batch(tool(),call('b','read','x'*4097)),2)):
+            self.observe([b,GOOD],'DONE',2)
+            sent=self.bodies[-1]['messages']
+            ids=[c['id'] for c in sent[2]['tool_calls']]
+            self.assertEqual((len(ids),len(set(ids))),(ran,ran))
+            self.assertEqual([m['tool_call_id'] for m in sent[3:]],ids)
+
+    def test_two_different_bad_finals_then_good(self):
+        first,second=choice(text='draft one'),choice(text='draft two')
+        self.observe([batch(tool()),first,second,GOOD],'DONE',4)
+        history=self.bodies[-1]['messages']
+        self.assertEqual([m['content'] for m in history if m['role']=='assistant' and m.get('content')],
+                         ['draft one','draft two'])
+        rejects=[e for e in self.events if e['event']=='invalid_final']
+        self.assertEqual([(e['reason'],e['bytes']) for e in rejects],[('SECTIONS',9)]*2)
+        self.observe([batch(tool()),first,second,choice(text='draft three')],'INVALID_FINAL',4)
+
+    def test_blocked_draft_is_not_replayed(self):
+        # Passes as bare text, but not once wrapped in the request body.
+        self.observe([batch(tool()),choice(text='Xem nhãn token:'),GOOD],'DONE',3)
+        self.assertEqual([m['role'] for m in self.bodies[-1]['messages']][-2:],['tool','user'])
+
+    def test_final_without_evidence_gets_hint(self):
+        self.observe([GOOD,batch(tool()),GOOD],'DONE',3)          # PLAN-neon-high5, turn 1
+        self.assertIn('read',self.bodies[1]['messages'][-1]['content'])
+        self.assertEqual([e['reason'] for e in self.events if e['event']=='invalid_final'],['EVIDENCE'])
+
+    def test_bad_final_on_turn_16_is_repaired(self):
+        (self.tree/'a.txt').write_text('a\n'*80)
+        reads=[batch(tool(str(i),path='a.txt',start=i+1,limit=1)) for i in range(15)]
+        diff=choice(text='diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n')
+        for mode,good in (('plan',GOOD),('implement',diff)):
+            with self.subTest(mode=mode):
+                self.observe([*reads,choice(text='draft'),good],'DONE',17,mode=mode)
+        # Forced turns still never dispatch.
+        self.observe([*reads,choice(text='draft'),batch(tool('z')),LATE],'LIMIT',18)
 
     def test_repair_and_stall(self):
         for bad in ('','# Plan\n## Phase test acceptance\nx\n## Other\ny',
@@ -40,31 +84,36 @@ class Protocol(Offline):
             self.observe([batch(tool()),choice(text=bad),choice(text=bad)],'INVALID_FINAL',3)
             self.assertEqual(self.paths.count(self.tree/'a.txt'),1)
         self.observe([batch(tool()),choice(text=''),GOOD],'DONE',3)
-        self.observe([batch(tool(str(i))) for i in range(3)],'STALLED',3)
+        self.observe([*[batch(tool(str(i))) for i in range(3)],LATE],'STALLED',4)
+        self.bodies.pop()  # the packed fallback request has no tool messages
         self.assertEqual(self.results('0','1')[-1]['error']['code'],'REPEATED_CALL')
-        self.observe([batch(tool(str(i),path='a.txt',limit=1+i%2)) for i in range(4)],'STALLED',4)
+        self.observe([*[batch(tool(str(i),path='a.txt',limit=1+i%2)) for i in range(4)],LATE],'STALLED',5)
         p=self.tree/'s/s/s'
         p.mkdir(parents=True)
         (p/'note.txt').write_text('needle')
         self.observe([batch(tool()),*[batch(tool(str(i),'grep',query='needle',path=path))
-                      for i,path in enumerate(('s/s/s','s/s','s','.'))]],'STALLED',5)
+                      for i,path in enumerate(('s/s/s','s/s','s','.'))],LATE],'STALLED',6)
         self.observe([batch(tool(),*[tool(str(i),'grep',query=str(i)) for i in range(3)]),GOOD],'DONE',2)
 
     def test_turn_and_call_limits(self):
         (self.tree/'a.txt').write_text('a\n'*80)
         def page(i): return tool(str(i),path='a.txt',start=i+1,limit=1)
         turns=[batch(page(i)) for i in range(16)]
-        self.observe(turns,'LIMIT',16)
+        self.observe(turns+[LATE],'LIMIT',17)
         self.assertEqual(self.paths.count(self.tree/'a.txt'),15)
-        self.assertEqual(self.bodies[-1]['messages'][-1]['content'],h.FINAL_PROMPT)
+        self.assertEqual(self.bodies[-2]['messages'][-1]['content'],h.FINAL_PROMPT)
+        self.assertEqual(self.events[-1]['fallback'],'LIMIT')
         groups=[batch(*[page(i+j) for j in range(4)]) for i in range(0,32,4)]
-        self.observe(groups+[batch(page(33))],'LIMIT',9)
+        self.observe(groups+[batch(page(33)),LATE],'LIMIT',10)
         self.assertEqual(self.paths.count(self.tree/'a.txt'),32)
-        self.observe(groups[:-1]+[batch(page(28),page(29),page(30)),batch(page(31),page(32))],'LIMIT',9)
-        self.assertEqual(self.paths.count(self.tree/'a.txt'),31)
-        self.observe([batch(tool('a',path='../x'),tool('b',path='../y'))],'TOOL_ERRORS',1)
+        self.observe(groups[:-1]+[batch(page(28),page(29),page(30)),batch(page(31),page(32)),GOOD],'DONE',10)
+        self.assertEqual(self.paths.count(self.tree/'a.txt'),32)
+        note,final=self.bodies[-1]['messages'][-2:]
+        self.assertIn('1/2',note['content'])
+        self.assertEqual(final['content'],h.FINAL_PROMPT)
+        self.observe([batch(tool('a',path='../x'),tool('b',path='../y')),batch(tool('c')),GOOD],'DONE',3)
         self.observe([batch(tool(),*[tool(str(i),'write') for i in range(3)]),
-                      batch(tool('4','fake'),tool('5','fake'))],'TOOL_ERRORS',2)
+                      batch(tool('4','fake'),tool('5','fake')),LATE],'TOOL_ERRORS',3)
 
     def test_http_routes_retries_and_audit(self):
         for status,error in ((301,'HTTP_ERROR'),(400,'HTTP_ERROR'),(401,'AUTH_FAILED'),(403,'AUTH_FAILED'),(502,'HTTP_ERROR'),(429,'HTTP_429')):
@@ -128,11 +177,11 @@ class Protocol(Offline):
             raw=h.enc(GOOD)
             raw+=b' '*(262144+delta-len(raw))
             self.observe([batch(tool()),raw],'RESPONSE_LIMIT' if delta>0 else 'DONE',2)
-            final=FINAL+'x'*(32768+delta-len(FINAL.encode()))
+            final=FINAL+'x'*(49152+delta-len(FINAL.encode()))
             if delta>0:
                 with self.assertRaisesRegex(h.Fail,'INVALID_FINAL'): h.valid_final(final)
             else: h.valid_final(final)
-            self.spec.write_text('s'*(24576+delta))
+            self.spec.write_text('s'*(32768+delta))
             if delta>0: self.observe([],'SPEC_INVALID',0,catalog=[])
             else: self.observe([batch(tool()),GOOD],'DONE',2)
             self.spec.write_text('task')
@@ -164,22 +213,25 @@ class Protocol(Offline):
             name='p'+str(i)+'.txt'
             (self.tree/name).write_text('1'*15400)
             pages.append(batch(tool(str(i),path=name)))
-        self.observe(pages,'LIMIT',9)
+        self.observe(pages+[LATE],'LIMIT',10)
         self.assertNotIn(self.tree/'p8.txt',self.paths)
-        self.assertEqual(self.bodies[-1]['messages'][-1]['content'],h.FINAL_PROMPT)
+        self.assertEqual(self.bodies[-2]['messages'][-1]['content'],h.FINAL_PROMPT)
         self.observe(pages[:7]+[batch(tool('a',path='p7.txt'),tool('b',path='p8.txt'),tool('c'),tool('d','list')),GOOD],'DONE',9)
         result=self.results(*map(str,range(7)),'a','b','c','d')
         self.assertEqual(result[-3]['error']['code'],'CONTEXT_LIMIT')
 
     def test_real_aggregate_ceiling(self):
-        self.spec.write_text('s'*24576)
+        # Largest spec, three big reads, then every repair turn until 2 MiB is spent.
+        self.spec.write_text('s'*65536)
         calls=[]
-        for i in range(12):
+        for i in range(15):
             p=self.tree/(str(i)+'.txt')
-            p.write_text('1'*(15300 if i<6 else 1))
+            p.write_text('1'*(15300 if i<3 else 1))
             calls.append(batch(tool(str(i),path=p.name)))
-        self.observe(calls+[(503,b'','0')],'CONTEXT_LIMIT',13)
-        self.assertGreater(sum(map(len,self.raw))+len(self.raw[-1]),1310720)
+        bad=batch(tool('x'))
+        bad['choices'][0]['index']=1
+        self.observe(calls+[bad,bad,choice(text='')],'CONTEXT_LIMIT',18,mode='review')
+        self.assertGreater(sum(map(len,self.raw))+len(self.raw[-1]),h.SESSION_BYTES)
 
     def test_connect_failure_audit_and_routing(self):
         def hook(s):
@@ -208,7 +260,7 @@ class Protocol(Offline):
 
     def test_production_budget_edges(self):
         for delta in (-1,0,1):
-            for sent,size in ((0,131072+delta),(1310720-100,100+delta)):
+            for sent,size in ((0,131072+delta),(h.SESSION_BYTES-100,100+delta)):
                 if delta>0:
                     with self.assertRaisesRegex(h.Fail,'CONTEXT_LIMIT'): h.check_budget(sent,size)
                 else: h.check_budget(sent,size)

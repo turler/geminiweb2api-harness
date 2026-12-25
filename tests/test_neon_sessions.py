@@ -8,6 +8,10 @@ from offline import h, MODEL, CATALOG, GOOD, batch, tool
 from test_review_regressions import args, call
 
 
+# The packed fallback turn answers with a call, so the original error stands.
+LATE = batch(tool('late'))
+
+
 class NeonSessions(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -51,36 +55,35 @@ class NeonSessions(unittest.TestCase):
 
     def test_oversized_batch_after_three_or_seven_calls(self):
         second = batch(*self.second, tool('g', 'grep', query='another'))
-        for history, total, count in [([self.first], 3, 5), ([self.first, second], 7, 6)]:
-            oversized = batch(*(tool('opaque'+str(i), path='private-location.py') for i in range(count)))
-            self.replay([*history, oversized], ('PROTOCOL', 3))
+        for history, total in [([self.first], 3), ([self.first, second], 7)]:
+            oversized = batch(*(tool('opaque'+str(i), path='private-location.py') for i in range(33)))
+            self.replay([*history, oversized, oversized, oversized, LATE], ('PROTOCOL', 3))
             self.assertEqual(len(self.tools), total)
             self.assertEqual([e['error'] for e in self.tools if e['error']],
                              [] if total == 3 else ['SCAN_LIMIT'] * 2)
-            last = self.events[-1]
-            self.assertEqual((last['event'], last['detail'], last['call_count']),
-                             ('protocol_error', 'CALL_COUNT', count))
+            last = [e for e in self.events if e['event'] == 'protocol_error'][-1]
+            self.assertEqual((last['event'], last['detail'], last['call_count'], last['calls']),
+                             ('protocol_error', 'CALL_COUNT', 33, 33))
             self.assertNotIn('opaque', str(self.events))
             self.assertNotIn('private-location', str(self.events))
 
     def test_protocol_diagnostics_do_not_echo_model_data(self):
         mixed = batch(tool('opaque'))
         mixed['choices'][0]['message']['content'] = 'ignored-text'
-        for reply, detail in [(mixed, 'MIXED_CONTENT'), (batch(tool('a')), 'DUPLICATE_ID'),
-                              (batch(call('opaque', 'read', 'x'*2049)), 'ARGUMENTS')]:
-            self.replay([self.first, reply], ('PROTOCOL', 3))
-            self.assertEqual(self.events[-1]['detail'], detail)
-            self.assertEqual(len(self.tools), 3)
+        for reply, note in [(mixed, 'MIXED_CONTENT'), (batch(tool('a')), 'CALL_ID'),
+                            (batch(call('opaque', 'read', 'x'*4097)), 'ARGUMENTS')]:
+            self.replay([self.first, reply, GOOD])
+            self.assertIn([note], [e['notes'] for e in self.events if e['event'] == 'normalized'])
             for value in ('opaque', 'ignored-text', 'x'*40):
                 self.assertNotIn(value, str(self.events))
 
-    def test_two_denials_abort_mid_batch_at_ten(self):
+    def test_two_denied_files_continue_mid_batch(self):
         (self.tree / 'bad.html.j2').write_text('safe\npassword = sentinel-in-template')
         third = batch(tool('g', path='src/other.j2'), tool('h', path='src/3.py'),
                       tool('i', path='src/4.py'))
         fourth = batch(tool('j', path='bad.html.j2', limit=1), tool('k', 'list'))
-        self.replay([self.first, batch(*self.second), third, fourth], ('TOOL_ERRORS', 4))
-        self.assertEqual(len(self.tools), 10)
+        self.replay([self.first, batch(*self.second), third, fourth, GOOD])
+        self.assertEqual(len(self.tools), 11)
         self.assertEqual([(e['error'], e['denied_at'], e['denials']) for e in self.tools if e['error']],
                          [('SCAN_LIMIT', None, 0), ('DENIED', 'validation', 1), ('DENIED', 'dispatch', 2)])
         self.assertNotIn('sentinel-in-template', str(self.events))
@@ -105,3 +108,61 @@ class NeonSessions(unittest.TestCase):
         for name in ('other.j2', 'config.html.j2', '.env.html.j2', 'key.html.j2', 'a.pem.html.j2'):
             with self.assertRaisesRegex(h.Fail, 'DENIED'):
                 h.validate_object('read', {'path': name})
+
+    def test_denied_files_do_not_kill_session(self):
+        for name in ('x.py', 'y.py'):
+            (self.tree/'src'/name).write_text('password = "sentinel-value"\n')
+        denied = batch(tool('d', path='src/x.py'), tool('e', path='src/y.py'))
+        self.replay([self.first, denied, GOOD])          # PLAN-neon-high, high2
+        self.assertEqual([e['error'] for e in self.tools[-2:]], ['DENIED']*2)
+        self.assertEqual({e['denied_rule'] for e in self.tools[-2:]}, {'LABEL'})
+        self.assertEqual({e['denied_line'] for e in self.tools[-2:]}, {1})
+        self.assertNotIn('sentinel-value', str(self.events))
+
+    def test_same_denied_file_counts_once(self):
+        (self.tree/'src/x.py').write_text('password = "sentinel-value"\n')
+        windows = batch(tool('d', path='src/x.py', start=1), tool('e', path='src/x.py', start=2))
+        self.replay([self.first, windows, GOOD])         # PLAN-neon-high5
+        self.assertEqual([e['denials'] for e in self.tools[-2:]], [1, 1])
+
+    def test_six_denied_files_stop(self):
+        calls = [tool('d'+str(i), path=f'../{i}') for i in range(6)]
+        self.replay([self.first, batch(*calls[:3]), batch(*calls[3:]), LATE], ('TOOL_ERRORS', 4))
+
+    def test_hard_errors_stop_at_eight_total(self):
+        bad = lambda i: tool('w'+str(i), 'write')
+        good = lambda i: tool('r'+str(i), path=f'src/{i}.py')
+        self.replay([batch(bad(0), bad(1), bad(2), good(0)), batch(bad(3), bad(4), bad(5), good(1)),
+                     batch(bad(6), bad(7)), LATE], ('TOOL_ERRORS', 4))
+
+    def test_large_batch_is_clipped_and_reported(self):
+        (self.tree/'src/long.py').write_text('x\n'*40)
+        many = [tool('m'+str(i), path='src/long.py', start=i+1, limit=1) for i in range(10)]
+        self.replay([self.first, batch(*many), GOOD])
+        self.assertEqual(len(self.tools), 3+8)
+        self.assertIn('8/10', json.loads(self.posts[-1])['messages'][-1]['content'])
+
+    def test_recoverable_envelopes(self):
+        mixed = batch(tool('m'))
+        mixed['choices'][0]['message']['content'] = 'ignored-text'
+        stop = batch(tool('s', path='src/4.py'))
+        stop['choices'][0]['finish_reason'] = 'stop'
+        for reply, note in [(mixed, 'MIXED_CONTENT'), (batch(tool('a', path='src/3.py')), 'CALL_ID'),
+                            (batch(call('n', 'read', 'x'*4097)), 'ARGUMENTS'), (stop, 'FINISH')]:
+            with self.subTest(note=note):
+                (self.tree/'a.txt').write_text('hello\n')
+                self.replay([self.first, reply, GOOD])
+                self.assertIn(note, str([e for e in self.events if e['event'] == 'normalized']))
+                self.assertNotIn('ignored-text', str(self.events)+str(self.posts))
+
+    def test_protocol_repair_is_bounded(self):
+        bad = batch(*[tool('z'+str(i)) for i in range(33)])
+        self.replay([self.first, bad, GOOD])
+        self.replay([self.first, bad, bad, bad, LATE], ('PROTOCOL', 3))
+
+    def test_environment_errors_do_not_count(self):
+        missing = [batch(tool('m'+str(i), path=f'gone{i}.py'), tool('n'+str(i), path=f'src/{i}.py'))
+                   for i in range(4)]
+        missing.insert(0, batch(*[tool('q'+str(i), path=f'no{i}.py') for i in range(4)], tool('g', path='src/4.py', limit=2)))
+        self.replay([*missing, GOOD])
+        self.assertEqual([e['error'] for e in self.tools].count('NOT_FOUND'), 8)

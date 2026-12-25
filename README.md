@@ -9,7 +9,78 @@ python3 -I -m unittest discover -s tests
 
 The harness only connects to fixed `127.0.0.1:18630` after local input validation. It reads the API key from the trusted config under the UID home directory at run time. The selected checkout must be authorized for upstream sharing. Output and JSONL log must be in an existing private directory outside that checkout; each output basename must be new. No tool writes to the checkout. Six tools are exposed: list, read, grep, git_status, git_diff, git_log.
 
-Limits: 16 turns, 32 calls, 900 seconds, 128 KiB per POST, 1.25 MiB aggregate POST, 256 KiB response, 512 KiB file. Exit codes: 0 published; 2 input/config/I/O; 3 HTTP/protocol/model; 4 timeout/budget/stall/final; 5 safety; 130 interrupt. The JSONL contains event metadata only.
+Every mode shares 128 KiB per POST, 2 MiB aggregate POST, 256 KiB response and 512 KiB per file. Exit codes: 0 published; 2 input/config/I/O; 3 HTTP/protocol/model; 4 timeout/budget/stall/final; 5 safety; 130 interrupt. The JSONL contains event metadata only.
+
+## Modes
+
+`--mode` selects the output. Without it the harness writes a plan.
+
+| | plan | implement | review | content |
+|---|---:|---:|---:|---:|
+| Tool turns | 16 | 16 | 16 | 12 |
+| Calls | 32 | 32 | 32 | 24 |
+| Session (s) | 900 | 1500 | 900 | 600 |
+| Spec (bytes) | 32768 | 49152 | 65536 | 32768 |
+| Final (bytes) | 49152 | 98304 | 49152 | 65536 |
+| Turn that may be final, deep+high (s) | 240 | 480 | 240 | 240 |
+| Turn that may be final, other (s) | 180 | 240 | 180 | 180 |
+| File read required before final | yes | yes | yes | no |
+
+Plan finals need a title and non-empty implementation, test and acceptance headings. Implement finals are a unified diff. Review and content finals only need to be non-empty, within size and not a tool-call echo; state any stricter format in the spec, and use a contract to enforce headings.
+
+### Spec contract
+
+Optional. It must start at the first byte of the spec:
+
+```text
+<!-- harness-contract
+{"mode":"review","sections":["Kết luận","Phát hiện"],"max_bytes":16384}
+-->
+Task text...
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `mode` | one of the four | Used when `--mode` is absent. A different `--mode` is `SPEC_INVALID` |
+| `sections` | 1-12 strings, 80 characters each | Required headings with content; replaces the plan labels. Not allowed with implement |
+| `max_bytes` | 1024 to the mode ceiling | Can only tighten |
+| `evidence` | bool | Whether a file read is required. `false` is refused for implement |
+| `tools` | `"auto"` or `"none"` | `none` sends one request without tools. Needs `context` when the mode requires evidence |
+| `context` | 1-16 paths | Files the harness reads under the worktree, screens, and puts in the first request |
+
+A `context` file that is missing, refused, or too large for one request is `SPEC_INVALID` before any HTTP. Nothing is truncated; the log gives only the position of the path.
+
+Unknown fields, wrong types and duplicate keys are `SPEC_INVALID` before any HTTP. The block is removed before the spec is sent, so describe the headings in the task text too. A contract changes the output format only, never tools, secret screening or mode ceilings. `<!-- verified-excerpts -->` may follow the contract directly.
+
+Content example, run with `--mode content`:
+
+```text
+Viết bài giới thiệu Helium, khoảng 300 từ, tiếng Việt, giọng thân thiện.
+```
+
+Review example:
+
+```text
+<!-- harness-contract
+{"mode":"review","sections":["Kết luận","Phát hiện"]}
+-->
+Review src/audit.rs. Trả hai mục "## Kết luận" và "## Phát hiện".
+```
+
+## Recoverable errors
+
+- Up to 8 calls of a batch run (32 are accepted, the model is told what did not run). Text next to calls is dropped; bad or repeated call IDs are replaced; arguments over 4096 bytes return `BAD_ARGS`.
+- An unreadable response (shape, finish reason, call name) is retried with a fixed prompt, at most twice per session. A wrong model or invalid JSON stops at once.
+- A rejected final is sent back with the reason, at most twice; an identical repeat stops the session.
+- `DENIED` is counted per file and stops the session at six files. `BAD_ARGS` and `UNKNOWN_TOOL` stop it after five in a row or eight in total. Other tool errors do not count.
+
+`--debug-raw` (off by default) writes the first rejected response to `<output>.raw.json`, mode 0600, only if it passes the secret screen. It contains model text; delete it after diagnosis. The log records `raw` as `SAVED` or `BLOCKED`.
+
+## Fallback without tools
+
+When the tool loop breaks (`PROTOCOL` after its repairs, `TOOL_ERRORS`, `STALLED`, `LIMIT`, `CONTEXT_LIMIT`, or HTTP 502 on a request with tools), the harness sends one new conversation without tools: the spec plus the evidence already read. When space runs out, `context` files are kept first, then the newest reads; the prompt states how many items were dropped and how many files were `DENIED`. It happens at most once, only with 60 s or more left, and, when the mode requires evidence, only if some was read and at least one item fits. It never follows `SENSITIVE_DATA`, `AUTH_FAILED`, a wrong model, `TIMEOUT`, 429/503 or `INVALID_FINAL`. If the model answers that turn with tool calls, the original error stands.
+
+**A fallback result still exits 0 and may rest on partial evidence.** Check `fallback` in the `end` log event (`null` for a full run) before relying on the output, especially for reviews.
 
 ## Dispatching implementation tasks
 
@@ -17,7 +88,7 @@ Use `--mode implement` for a unified diff. The system prompt requires a `read` o
 
 For a self-contained edit, put `<!-- verified-excerpts -->` on the first line and one `Allowlist: ~relative/path.rs` line in the instructions. End the spec with one or more fenced excerpts. Each opening fence has three backticks followed by a language and a one-based inclusive range such as `rust L20-L35`. Put only whitespace between blocks. The harness screens the entire target locally and matches every excerpt exactly, including indentation and final LF, before contacting the service. A mismatch stops the session with `SPEC_INVALID`. Verified excerpts supply first-turn evidence and disable model tools for that session.
 
-Plan turns and implementation turns before evidence have a 120 s limit. After a nonempty read or a Git diff hunk, an implementation turn may take up to 480 s for `gemini-deeper-analysis` with high effort and 240 s for other profiles, including retries and tools. The response determines whether the turn is final, so a further tool turn can also use that time. The 900 s session deadline still wins. A sent POST that times out may still be running upstream. Waiting longer avoids replaying it and potentially consuming quota twice. Only connection failures before sending and HTTP 429/503 can be retried, once per request and twice per session in total.
+Turns before evidence have a 120 s limit. After a nonempty read or a Git diff hunk (or from the first turn when the mode needs no evidence), a turn may take the mode limit from the table above, including retries and tools. The response determines whether the turn is final, so a further tool turn can also use that time. The session deadline of the mode still wins. Scripts that assumed 900 s for implement runs must raise their own timeout. A sent POST that times out may still be running upstream. Waiting longer avoids replaying it and potentially consuming quota twice. Only connection failures before sending and HTTP 429/503 can be retried, once per request and twice per session in total.
 
 For a pool of three available accounts, schedule at most **three concurrent sessions** across dispatchers. Start with two for long high-effort diffs and queue the rest. This is a scheduling recommendation, not a measured capacity or an enforced limit. The harness cannot see account assignment or queue time. A timeout alone cannot establish pool contention. Use a fresh output name for each attempt, including after a timeout that left only a JSONL log.
 
@@ -32,5 +103,5 @@ Tests use disposable checkouts, synthetic credentials and fake HTTP. The slow-dr
 - Use absolute paths, a non-root UID and a stable, approved checkout. Root and output must stay on the mount covering /, with no nested mounts under the checkout. Concurrent hostile writers or remounts are outside the threat model.
 - Git requires an independent checkout with an internal .git directory and supported local configuration. Redirects, unsupported helpers, unsafe metadata and unverifiable stores disable Git access. A partial status cannot establish a clean checkout.
 - Deadlines apply to the session, each turn including retries, and individual tools. Git output is capped at 2 MiB per command. Context is reserved for pending tool results and the final reminder.
-- Content screening is heuristic. Unlabelled, split or encoded secrets can evade detection. Use only material approved for upstream sharing.
+- Content screening is heuristic. Tokens split across lines or string concatenation are joined before matching, but split labels (`"tok" + "en=..."`), split prefixes, all-letter split tokens, base64 and unlabelled secrets can evade detection. A secret shaped like a field path ending in `.key` is allowed. Use only material approved for upstream sharing.
 - If stderr reports PUBLISHED, inspect the existing plan before retrying. An error after linking can leave a complete plan at the requested destination.

@@ -11,7 +11,7 @@ class Acceptance(unittest.TestCase):
    a=argparse.Namespace(model=h.MODELS[1],effort='high',worktree=d,spec='',output='')
    with self.assertRaises(h.Fail) as failure:h.run_session(a,client=fake,key='FAKE-KEY-ONLY',root=root,spec_text='task')
    self.assertEqual(failure.exception.code,'STALLED')
-   self.assertEqual(len(bodies),2)
+   self.assertEqual(len(bodies),3)
    last=json.loads(bodies[1])['messages'][-1]
    self.assertEqual(last['tool_call_id'],'c1')
    self.assertEqual(json.loads(last['content'])['error']['code'],'DENIED')

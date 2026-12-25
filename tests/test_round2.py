@@ -100,8 +100,7 @@ class Round2(unittest.TestCase):
 
     def test_malformed_envelopes_fail_before_batch(self):
         base={'model':MODEL,'choices':[{'index':0,'finish_reason':'tool_calls','message':{'role':'assistant','content':None,'tool_calls':[]}}]}
-        for calls in ([],[{'id':'ok','type':'function','function':{'name':'read','arguments':'{}'}},{'id':'bad id','type':'function','function':{'name':'read','arguments':'{}'}}],
-                      [{'id':str(i),'type':'function','function':{'name':'read','arguments':'{}'}} for i in range(5)]):
+        for calls in ([],[{'id':str(i),'type':'function','function':{'name':'read','arguments':'{}'}} for i in range(33)]):
             item=json.loads(json.dumps(base)); item['choices'][0]['message']['tool_calls']=calls
             seen=set()
             with self.assertRaises(h.Fail): h.parse_choice(item,MODEL,seen)

@@ -119,7 +119,7 @@ class Offline(unittest.TestCase):
         self.git('add','.')
         self.git('commit','-qm',subject)
 
-    def observe(self, replies, reason, posts, *, catalog=None, output=None, root=None, published=False, pre=False, hook=None, mode=None):
+    def observe(self, replies, reason, posts, *, catalog=None, output=None, root=None, published=False, pre=False, hook=None, mode=None, flags=()):
         self.run_no+=1
         self.out=self.base/('out'+str(self.run_no))
         self.out.mkdir()
@@ -200,6 +200,7 @@ class Offline(unittest.TestCase):
             if hook: hook(s)
             argv=['--worktree',str(root or self.tree),'--output',str(self.plan),'--spec',str(self.spec)]
             if mode: argv.extend(['--mode',mode])
+            argv.extend(flags)
             rc=h.main(argv)
         self.assertEqual(set(os.listdir('/proc/self/fd')),fds)
         self.assertEqual(before,snapshot(self.tree))
@@ -231,8 +232,8 @@ class Offline(unittest.TestCase):
             channels.append(b.decode())
             channels.extend(logical(body))
             self.assertLessEqual(len(b),131072)
-            self.assertEqual([x['function']['name'] for x in body['tools']],list(h.TOOL_RULES))
-        self.assertLessEqual(sum(map(len,self.raw)),1310720)
+            if 'tools' in body: self.assertEqual([x['function']['name'] for x in body['tools']],list(h.TOOL_RULES))
+        self.assertLessEqual(sum(map(len,self.raw)),h.SESSION_BYTES)
         for argv,proc in self.children:
             self.assertIsNotNone(proc.returncode)
             channels.extend(argv)

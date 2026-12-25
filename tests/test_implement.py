@@ -55,7 +55,8 @@ class Implement(Offline):
 
     def test_only_implement_with_evidence_gets_longer_turn(self):
         for mode, first, final, cap in (
-            ('plan', batch(tool()), GOOD, 120),
+            ('plan', batch(tool('a', 'list')), GOOD, 120),
+            ('plan', batch(tool()), GOOD, 240),
             ('implement', batch(tool('a', 'list')), DIFF, 120),
             ('implement', batch(tool()), DIFF, 480),
         ):
@@ -68,7 +69,12 @@ class Implement(Offline):
     def test_session_deadline_clips_diff_turn(self):
         (self.tree/'a.txt').write_text('one\ntwo\nthree\nfour\n')
         reads = [self.after(seconds, batch(tool(str(i), path='a.txt', start=i, limit=1)))
-                 for i, seconds in enumerate((110, 230, 230, 230), 1)]
+                 for i, seconds in enumerate((110, 430, 430, 430), 1)]
         self.observe([*reads, self.after(100, DIFF)], 'TIMEOUT', 5, mode='implement')
-        self.assertEqual(self.timeouts, [10, 120, 480, 480, 330, 100])
-        self.assertEqual(self.events[-1]['duration_ms'], 900000)
+        self.assertEqual(self.timeouts, [10, 120, 480, 480, 480, 100])
+        self.assertEqual(self.events[-1]['duration_ms'], 1500000)
+
+    def test_markdown_final_is_repaired_as_diff(self):
+        self.observe([batch(tool()), choice(text='# Kế hoạch'), DIFF], 'DONE', 3, mode='implement')
+        self.assertIn('diff --git', self.bodies[-1]['messages'][-1]['content'])
+        self.assertEqual([e['reason'] for e in self.events if e['event'] == 'invalid_final'], ['NOT_DIFF'])

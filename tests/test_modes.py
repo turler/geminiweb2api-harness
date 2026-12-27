@@ -109,3 +109,13 @@ class Modes(Offline):
 
     def test_default_is_still_plan(self):
         self.observe([batch(tool()), ARTICLE, choice(text=FINAL)], 'DONE', 3)
+
+    def test_review_guidance_instructs_inconclusive_on_missing_evidence(self):
+        inconclusive = choice(text='## Kết luận\nINCONCLUSIVE — thiếu bằng chứng cho tiêu chí C2 (.env.production bị DENIED).\n')
+        self.observe([batch(tool(), tool('b', path='.env.production')), inconclusive], 'DONE', 2, mode='review')
+        system = self.bodies[0]['messages'][0]['content']
+        self.assertIn('INCONCLUSIVE', system)
+        self.assertIn('Chỉ kết luận FAIL khi có bằng chứng trực tiếp', system)
+        self.assertIn('error.reason', system)
+        self.assertIn('INCONCLUSIVE', h.no_tool_system('review'))
+        self.assertEqual(self.results('a', 'b')[1]['error']['reason'], 'PATH_POLICY')

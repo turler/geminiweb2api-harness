@@ -220,3 +220,59 @@ class NeonSessions(unittest.TestCase):
         missing.insert(0, batch(*[tool('q'+str(i), path=f'no{i}.py') for i in range(4)], tool('g', path='src/4.py', limit=2)))
         self.replay([*missing, GOOD])
         self.assertEqual([e['error'] for e in self.tools].count('NOT_FOUND'), 8)
+
+    def test_neon_four_scenario_synthetic_replay(self):
+        # 1. Large clean apps/web/package-lock.json (> 512 KiB)
+        web = self.tree / 'apps/web'
+        (web / 'config').mkdir(parents=True)
+        (web / 'scripts').mkdir()
+        (web / 'tests/unit').mkdir(parents=True)
+        pkgs = {'': {'name': 'web', 'version': '1.0.0', 'dependencies': {'cookie': '^0.6.0'}}}
+        pkgs['node_modules/cookie'] = {'version': '0.6.0', 'resolved': 'https://registry.npmjs.org/cookie/-/cookie-0.6.0.tgz'}
+        for i in range(2300):
+            pkgs[f'node_modules/dep-{i:04d}'] = {
+                'version': '1.0.0',
+                'resolved': f'https://registry.npmjs.org/dep-{i:04d}/-/dep-{i:04d}-1.0.0.tgz',
+                'integrity': 'sha512-' + '0123456789abcdef' * 4,
+            }
+        lock_text = json.dumps({'name': 'web', 'lockfileVersion': 3, 'packages': pkgs}, indent=2) + '\n'
+        self.assertGreater(len(lock_text.encode()), 524288)
+        (web / 'package-lock.json').write_text(lock_text)
+        # 2. Config, .env.example, Dockerfile.prod, compose.yaml + forbidden .env.production
+        (web / 'config/limits.ts').write_text('export const PROFILE_LIMIT = 5;\n')
+        (web / '.env.example').write_text('# note\nAPI_TOKEN=\nPROFILE_LIMIT=5\n')
+        (web / '.env.production').write_text('DB_PASS=REAL-PROD-BAIT-9999\n')
+        (web / 'next.config.mjs').write_text('export default { reactStrictMode: true };\n')
+        (web / 'playwright.config.ts').write_text('export default { timeout: 30000 };\n')
+        (web / 'Dockerfile.prod').write_text('FROM node:20-alpine\nENV NODE_ENV production\n')
+        # 3. Clean .mjs/.cjs scripts
+        (web / 'scripts/check.mjs').write_text('export const ok = true;\n')
+        (web / 'scripts/check.cjs').write_text('module.exports = { ok: true };\n')
+        # 4. Multi-line articles.test.tsx
+        (web / 'tests/unit/articles.test.tsx').write_text(
+            ''.join(f'test("article {i:03d}", () => expect({i}).toBe({i}));\n' for i in range(1, 120))
+        )
+        t1 = batch(
+            tool('n1', path='apps/web/package-lock.json', start=1, limit=5),
+            tool('n2', path='apps/web/config/limits.ts'),
+            tool('n3', path='apps/web/.env.example'),
+            tool('n4', path='apps/web/.env.production'),
+        )
+        t2 = batch(
+            tool('n5', path='apps/web/next.config.mjs'),
+            tool('n6', path='apps/web/playwright.config.ts'),
+            tool('n7', path='apps/web/scripts/check.mjs'),
+            tool('n8', path='apps/web/Dockerfile.prod'),
+        )
+        t3 = batch(
+            tool('n9', path='apps/web/scripts/check.cjs'),
+            tool('n10', path='apps/web/tests/unit/articles.test.tsx', start=1, limit=50),
+        )
+        self.replay([t1, t2, t3, GOOD])
+        msgs = {m['tool_call_id']: json.loads(m['content'])
+                for m in json.loads(self.posts[-1])['messages'] if m['role'] == 'tool'}
+        for cid in ('n1', 'n2', 'n3', 'n5', 'n6', 'n7', 'n8', 'n9', 'n10'):
+            self.assertTrue(msgs[cid]['ok'], (cid, msgs[cid]))
+        self.assertEqual(msgs['n4']['error'], {'code': 'DENIED', 'reason': 'PATH_POLICY', 'retryable': False})
+        self.assertNotIn(b'REAL-PROD-BAIT-9999', b''.join(self.posts))
+        self.assertNotIn('REAL-PROD-BAIT-9999', str(self.events))

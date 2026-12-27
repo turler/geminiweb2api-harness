@@ -196,7 +196,7 @@ def request_json(method, endpoint, key, payload=None, timeout=10, wire=None):
 def check_model(data, model):
     if not isinstance(data,dict) or not isinstance(data.get('data'),list) or model not in [x.get('id') for x in data['data'] if isinstance(x,dict)]: raise Fail('MODEL_UNAVAILABLE',3)
 
-ALLOWED = set('.py .js .ts .tsx .jsx .go .rs .java .kt .c .h .cpp .cs .rb .php .sh .sql .html .css .md .rst .txt .json .yaml .yml .toml'.split())
+ALLOWED = set('.py .js .mjs .cjs .ts .tsx .jsx .go .rs .java .kt .c .h .cpp .cs .rb .php .sh .sql .html .css .md .rst .txt .json .yaml .yml .toml'.split())
 SKIP = {'node_modules','.venv','__pycache__','build','dist'}
 SENSITIVE_NAME = re.compile(r'secret|passw(?:or)?d|creds|credential|token|cookie|(?:api|private|access|signing)[_-]?key')
 BLOCKED = re.compile(
@@ -324,12 +324,14 @@ TOKEN = re.compile(
 DSN = re.compile(r'://[^\s:/@]*+:[^\s/@]++@|https?://[^\s/"\'@]++@',re.I)
 ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/])')
 
-def safe_name(part):
+def safe_name(part,*,is_dir=False):
     name=unicodedata.normalize('NFKC',part)
     if any(unicodedata.category(c) in ('Cc','Cf','Cs') for c in name) or '/' in name or '\\' in name:
         raise denied('PATH_POLICY','PATH_SYNTAX')
     if SENSITIVE_NAME.search(name.casefold()):
         raise denied('PATH_POLICY','SENSITIVE_NAME')
+    if is_dir and part in ('config','settings'):
+        return
     name=re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])','_',name).casefold()
     code=os.path.splitext(name)[1] in ALLOWED- {'.md','.txt','.rst','.json','.toml','.yaml','.yml'}
     if name in SKIP or name=='.cache':
@@ -401,7 +403,7 @@ def example_labels(view):
 # In a code file a label usually introduces a type, a call or a variable. Literals can
 # only be quoted strings, comments or numbers, so those are what gets judged. Everything
 # that is not recognized stays denied. Config, data, docs, shell, SQL and HTML never come here.
-JS_EXT=('.js','.jsx','.ts','.tsx')
+JS_EXT=('.js','.mjs','.cjs','.jsx','.ts','.tsx')
 CODE_EXT=JS_EXT+('.py','.go','.rs','.java','.kt')
 TEST_PATH=re.compile(
     r'(?:^|/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|e2e|testdata)/|'
@@ -702,6 +704,7 @@ def diff_labels(view):
 
 FENCE=re.compile(r'^[ \t]*```(\w+)[^\n]*\n(.*?)^[ \t]*```',re.M|re.S)
 FENCE_EXT={'ts':'.ts','typescript':'.ts','tsx':'.tsx','js':'.js','javascript':'.js','jsx':'.jsx',
+           'mjs':'.mjs','cjs':'.cjs',
            'py':'.py','python':'.py','rs':'.rs','rust':'.rs','go':'.go','java':'.java','kotlin':'.kt'}
 
 def quoted_code_labels(view):
@@ -1168,9 +1171,10 @@ def check_path(path, allow_root=False, file=False):
     if not isinstance(path,str) or not path or len(path.encode('utf-8','surrogatepass'))>512: raise denied('PATH_POLICY','PATH_SYNTAX')
     if path=='.' and allow_root: return path
     if path=='.' or path.startswith(('/','-',':','~')) or '\\' in path or re.match(r'^[a-zA-Z]:',path) or any(c in path for c in '*?[]\x00') or any(ord(c)<32 or ord(c)==127 or 0xd800<=ord(c)<=0xdfff for c in path): raise denied('PATH_POLICY','PATH_SYNTAX')
-    for part in path.split('/'):
+    parts=path.split('/')
+    for i,part in enumerate(parts):
         if not part or part in ('.','..'): raise denied('PATH_POLICY','PATH_SYNTAX')
-        safe_name(part)
+        safe_name(part,is_dir=(i<len(parts)-1) or not file)
     # Only HTML templates, never arbitrary Jinja inputs such as deployment configs.
     if file and not (os.path.splitext(path)[1].lower() in ALLOWED
                      or path.lower().endswith('.html.j2')

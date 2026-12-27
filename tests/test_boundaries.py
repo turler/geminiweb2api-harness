@@ -234,3 +234,48 @@ class Boundaries(Offline):
         dest.chmod(0o777)
         self.observe([],'OUTPUT_INVALID',0,catalog=[],pre=True,output=dest/'p.md')
         self.assertFalse(list(dest.iterdir()))
+
+    def test_mjs_cjs_and_config_dir_policy_with_baits(self):
+        (self.tree/'scripts').mkdir()
+        (self.tree/'config').mkdir()
+        (self.tree/'settings').mkdir()
+        (self.tree/'scripts/check.mjs').write_text('export const token = process.env.APP_TOKEN;\n')
+        (self.tree/'scripts/check.cjs').write_text('module.exports = { mode: "strict" };\n')
+        (self.tree/'next.config.mjs').write_text('export default { images: { unoptimized: true } };\n')
+        (self.tree/'playwright.config.ts').write_text('export default { timeout: 30000 };\n')
+        (self.tree/'config/env.ts').write_text('export const limit = Number(process.env.PROFILE_LIMIT ?? 5);\n')
+        (self.tree/'config/limits.ts').write_text('export const PROFILE_LIMIT = 5;\n')
+        (self.tree/'settings/app.mjs').write_text('export const region = "ap-southeast-1";\n')
+
+        # Sensitive files inside config/ must never be opened.
+        for bad in ('config/credentials.json', 'config/.env.production', 'config/private-key.pem', 'config/config.json'):
+            p = self.tree / bad
+            p.write_text(self.bait())
+            self.forbidden.add(p)
+            res = self.probe(path=bad)
+            self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'PATH_POLICY', 'retryable': False})
+            self.assertEqual(self.attempts.count(p.name), int(p.name == 'config.json'))
+            self.assertNotIn(p, self.paths)
+
+        # Clean files are listed and readable.
+        listed = [e['path'] for e in self.probe('list', path='config')['data']]
+        self.assertEqual(listed, ['config/env.ts', 'config/limits.ts'])
+        for ok_path in ('scripts/check.mjs', 'scripts/check.cjs', 'next.config.mjs',
+                        'playwright.config.ts', 'config/env.ts', 'config/limits.ts', 'settings/app.mjs'):
+            with self.subTest(ok_path=ok_path):
+                res = self.probe(path=ok_path)
+                self.assertTrue(res['ok'], res)
+
+        # Bait in .mjs, .cjs, next.config.mjs, playwright.config.ts, config/env.ts must deny whole file.
+        bait = self.bait()
+        for target, body in (
+            ('scripts/check.mjs', f'export const a = 1;\nexport const api_key = "{bait}";\n'),
+            ('scripts/check.cjs', f'const x = 1;\nmodule.exports = {{ password: "{bait}" }};\n'),
+            ('next.config.mjs', f'export default {{ env: {{ DB_PASS: "{bait}" }} }};\n'),
+            ('playwright.config.ts', f'export default {{ extraHTTPHeaders: {{ Authorization: "Bearer {bait}" }} }};\n'),
+            ('config/env.ts', f'export const token = process.env.T || "{bait}";\n'),
+        ):
+            with self.subTest(target=target):
+                (self.tree / target).write_text(body)
+                res = self.probe(path=target, start=1, limit=1)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})

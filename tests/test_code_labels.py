@@ -39,6 +39,13 @@ ALLOW = {
                  'fn f(token: String) {}', 'let key: [u8; 32] = derive(&seed);',
                  '#[cfg(test)]\nmod t { fn a() { let token = "fake-token"; } }'],
     'src/a.go': ['token := r.Header.Get("X-Token")', 'Password: req.Password,'],
+    'src/a.mjs': [
+        'export const cfg = { token: process.env.API_TOKEN, password: hashPassword(input.password) };',
+        'const TOKEN_COOKIE = "access_token";',
+    ],
+    'src/a.cjs': [
+        'module.exports = { token: req.headers.get("x-token"), credentials: "include" };',
+    ],
     'src/a.test.ts': ['password: "correct-horse-test"', 'promotionCode: "SALE10"', 'share_token: "test-share-token"',
                       'token: "fake-token-123"', 'password: "password123"'],
 }
@@ -75,6 +82,9 @@ DENY = {
     # A real value stays a real value in a test, whatever it is dressed as.
     'src/a.test.ts': ['password: "hunter2"', f'password: "{STRONG}"', f'token: "test-{HEX}"', 'password: "test-Xk9mQ2vL8pR4"',
                       'password: "Summer2024!"', 'token: "abc123" + "def456"'],
+    'src/a.mjs': [f'export const password = "{STRONG}";', 'export const token = env.TOKEN || "hunter2";',
+                  'const api_key = "hunter2";'],
+    'src/a.cjs': [f'module.exports = {{ secret: "{HEX}" }};', 'const password = "hunter2";'],
     # No source rules outside source files, not even in a tests directory.
     'tests/a.json': ['{"password":"password123"}'], 'a.yaml': ['token: fake-token-123', 'password: session.token'],
     'tests/a.toml': ['password = "test"'], 'a.sh': ['PASSWORD=hunter'], 'a.md': ['password: string'],

@@ -206,12 +206,38 @@ class LinkedWorktree(Offline):
         pack = self.common / 'objects/pack'
         self.check_shared_objects([next(pack.glob('*.pack')), next(pack.glob('*.idx'))])
 
+    def test_hardlinked_commit_graph(self):
+        self.git('commit-graph', 'write', '--reachable')
+        graph = self.common / 'objects/info/commit-graph'
+        self.check_shared_objects([graph])
+        with self.writable(graph, 0o002):
+            self.rejected('METADATA_POLICY')
+
+    def test_hardlinked_split_commit_graph(self):
+        self.git('commit-graph', 'write', '--reachable', '--split')
+        directory = self.common / 'objects/info/commit-graphs'
+        chain = directory / 'commit-graph-chain'
+        graph = next(directory.glob('graph-*.graph'))
+        self.check_shared_objects([chain, graph])
+        with self.writable(chain, 0o020) as gid:
+            with patch.object(os, 'getegid', return_value=gid + 1):
+                self.rejected('METADATA_POLICY')
+        private = self.admin / 'objects/info/commit-graphs'
+        private.mkdir(parents=True)
+        os.link(graph, private / graph.name)
+        self.rejected('METADATA_POLICY')
+
     def test_hardlinked_non_objects(self):
         objects = self.common / 'objects'
         source = self.base / 'unrelated'
         source.touch()
-        for name in ('ab/HEAD', 'ab/' + '0'*37, 'zz/' + '0'*38, 'info/commit-graph',
-                     'info/commit-graphs/commit-graph-chain',
+        for name in ('ab/HEAD', 'ab/' + '0'*37, 'zz/' + '0'*38,
+                     'info/commit-graph-chain', 'info/commit-graphs/commit-graph',
+                     'info/commit-graph.lock', 'info/graph-' + 'a'*40 + '.graph',
+                     'info/commit-graphs/graph-' + 'a'*39 + '.graph',
+                     'info/commit-graphs/graph-' + 'a'*41 + '.graph',
+                     'info/commit-graphs/graph-' + 'g'*40 + '.graph',
+                     'info/commit-graphs/graph-' + 'a'*64 + '.graph.tmp',
                      'pack/fake.pack', 'pack/pack-' + '0'*40 + '.keep'):
             with self.subTest(name=name):
                 path = objects / name

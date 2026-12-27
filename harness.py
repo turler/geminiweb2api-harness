@@ -1665,12 +1665,14 @@ def unsafe_git_writes(meta):
     return bool(meta.st_mode & stat.S_IWOTH or
                 (meta.st_mode & stat.S_IWGRP and meta.st_gid!=os.getegid()))
 
-# Local clones can share content-addressed loose objects and packs with their
-# lookup indexes. Diff reads blobs by OID via cat-file and still screens the
-# bytes for secrets. Keep device, owner and write checks on every shared inode.
+# Local clones can share loose objects, packs, lookup indexes and commit-graph
+# caches. Git uses the graphs for traversal. Log subjects and diff blobs still
+# pass secret checks. Keep device, owner and write checks on every shared inode.
 GIT_OBJECT_FILE=re.compile(
     r'objects/(?:[0-9a-f]{2}/[0-9a-f]{38}(?:[0-9a-f]{24})?'
-    r'|pack/pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(?:pack|idx))')
+    r'|pack/pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(?:pack|idx)'
+    r'|info/commit-graph'
+    r'|info/commit-graphs/(?:commit-graph-chain|graph-[0-9a-f]{40}(?:[0-9a-f]{24})?\.graph))')
 
 def check_git_meta(meta,dev,*,shared_path=''):
     if (meta.st_dev!=dev or meta.st_uid!=os.getuid() or unsafe_git_writes(meta)

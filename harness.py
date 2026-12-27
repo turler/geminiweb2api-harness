@@ -1665,9 +1665,19 @@ def unsafe_git_writes(meta):
     return bool(meta.st_mode & stat.S_IWOTH or
                 (meta.st_mode & stat.S_IWGRP and meta.st_gid!=os.getegid()))
 
-def check_git_meta(meta,dev):
+# Local clones can share content-addressed loose objects and packs with their
+# lookup indexes. Diff reads blobs by OID via cat-file and still screens the
+# bytes for secrets. Keep device, owner and write checks on every shared inode.
+GIT_OBJECT_FILE=re.compile(
+    r'objects/(?:[0-9a-f]{2}/[0-9a-f]{38}(?:[0-9a-f]{24})?'
+    r'|pack/pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(?:pack|idx))')
+
+def check_git_meta(meta,dev,*,shared_path=''):
     if (meta.st_dev!=dev or meta.st_uid!=os.getuid() or unsafe_git_writes(meta)
-        or not (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode) and meta.st_nlink==1)):
+        or not (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode))):
+        raise Fail('GIT_UNAVAILABLE')
+    if (stat.S_ISREG(meta.st_mode) and meta.st_nlink!=1 and
+        not (meta.st_nlink>1 and GIT_OBJECT_FILE.fullmatch(shared_path))):
         raise Fail('GIT_UNAVAILABLE')
 
 @contextlib.contextmanager
@@ -1749,7 +1759,7 @@ def inspect_git_metadata(fd,dev,scan,linked=False,prefix='',depth=0):
                 if not stat.S_ISREG(meta.st_mode): raise Fail('GIT_UNAVAILABLE')
             elif stat.S_ISDIR(meta.st_mode):
                 continue
-        check_git_meta(meta,dev)
+        check_git_meta(meta,dev,shared_path='' if linked else rel)
         if stat.S_ISDIR(meta.st_mode):
             with git_directory(fd,name,dev) as sub:
                 inspect_git_metadata(sub,dev,scan,linked,rel+'/',depth+1)

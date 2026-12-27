@@ -72,6 +72,7 @@ class LinkedWorktree(Offline):
         hidden.write_text('safe\n')
         self.git('add', '.')
         self.git('commit', '-qm', self.bait() + ' config.json')
+        self.link_objects((self.common / 'objects').glob('??/*'))
         hidden.unlink()
         path.write_text('clean\n')
         self.assertEqual(self.query('git_log')['data'][0]['subject'], '[filtered]')
@@ -176,16 +177,64 @@ class LinkedWorktree(Offline):
                 path.unlink()
                 moved.rename(path)
 
-    def test_hardlinks_and_external_mounts(self):
-        for path in (self.dotgit, self.admin / 'commondir', self.admin / 'gitdir',
-                     self.config, self.admin / 'index'):
+    def link_objects(self, paths):
+        for i, path in enumerate(paths):
+            os.link(path, self.base / f'object-{i}')
+
+    def check_shared_objects(self, paths):
+        self.link_objects(paths)
+        (self.tree / 'a.txt').write_text('changed\n')
+        status = self.query()
+        self.assertTrue(status['ok'], status)
+        self.assertEqual(status['data'], [dict(path='a.txt', x=' ', y='M')])
+        self.assertEqual(self.query('git_log')['data'][0]['subject'], 'fixture')
+        diff = self.query('git_diff', path='a.txt')
+        self.assertIn('-hello\n', [row['text'] for row in diff['data']])
+
+    def test_hardlinked_loose_objects(self):
+        objects = list((self.common / 'objects').glob('??/*'))
+        self.assertTrue(objects)
+        self.check_shared_objects(objects)
+        with self.writable(objects[0], 0o002):
+            self.rejected('METADATA_POLICY')
+        with self.writable(objects[0], 0o020) as gid:
+            with patch.object(os, 'getegid', return_value=gid + 1):
+                self.rejected('METADATA_POLICY')
+
+    def test_hardlinked_pack_and_index(self):
+        self.git('repack', '-adn')
+        pack = self.common / 'objects/pack'
+        self.check_shared_objects([next(pack.glob('*.pack')), next(pack.glob('*.idx'))])
+
+    def test_hardlinked_non_objects(self):
+        objects = self.common / 'objects'
+        source = self.base / 'unrelated'
+        source.touch()
+        for name in ('ab/HEAD', 'ab/' + '0'*37, 'zz/' + '0'*38, 'info/commit-graph',
+                     'info/commit-graphs/commit-graph-chain',
+                     'pack/fake.pack', 'pack/pack-' + '0'*40 + '.keep'):
+            with self.subTest(name=name):
+                path = objects / name
+                path.parent.mkdir(exist_ok=True)
+                os.link(source, path)
+                try:
+                    self.rejected('METADATA_POLICY')
+                finally:
+                    path.unlink()
+
+    def test_hardlinked_metadata(self):
+        layout = (self.dotgit, self.admin / 'commondir', self.admin / 'gitdir')
+        for path in (*layout, self.config, self.admin / 'index', self.admin / 'HEAD',
+                     self.common / 'HEAD', self.common / 'refs/heads/review'):
             with self.subTest(path=path):
                 link = self.base / 'hardlink'
                 os.link(path, link)
                 try:
-                    self.rejected()
+                    self.rejected('WORKTREE_LAYOUT' if path in layout else 'METADATA_POLICY')
                 finally:
                     link.unlink()
+
+    def test_external_mounts(self):
         mounts = h.verified_mounts() + (str(self.common / 'objects'),)
         with patch.object(h, 'verified_mounts', return_value=mounts):
             self.rejected('WORKTREE_LAYOUT')

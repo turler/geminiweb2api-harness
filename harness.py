@@ -324,7 +324,9 @@ TOKEN = re.compile(
 DSN = re.compile(r'://[^\s:/@]*+:[^\s/@]++@|https?://[^\s/"\'@]++@',re.I)
 ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/])')
 
-def safe_name(part,*,is_dir=False):
+def safe_name(part,*,is_dir=False,allow_env_example=False):
+    if allow_env_example and part=='.env.example':
+        return
     name=unicodedata.normalize('NFKC',part)
     if any(unicodedata.category(c) in ('Cc','Cf','Cs') for c in name) or '/' in name or '\\' in name:
         raise denied('PATH_POLICY','PATH_SYNTAX')
@@ -719,6 +721,9 @@ def quoted_code_labels(view):
         allowed|={m.start(1)+x for x in code_labels(m[1],'x.ts')}
     return allowed
 
+MAX_SOURCE_BYTES = 524288
+LOCKFILE_MAX_BYTES = 4194304
+ALLOWED_BASENAMES = frozenset(('Dockerfile', 'Dockerfile.dev', 'Dockerfile.prod', 'Makefile', 'LICENSE', '.env.example'))
 DOCKERFILE_BASENAMES = frozenset(('Dockerfile', 'Dockerfile.dev', 'Dockerfile.prod'))
 COMPOSE_BASENAME = re.compile(r'^(?:docker-)?compose(?:\.[A-Za-z0-9_-]+)?\.ya?ml$', re.I)
 
@@ -731,8 +736,109 @@ def is_compose(path):
 def is_package_lock(path):
     return isinstance(path, str) and os.path.basename(path) == 'package-lock.json'
 
+def is_env_example(path):
+    return isinstance(path, str) and os.path.basename(path) == '.env.example'
+
+def max_source_bytes(path=None):
+    return LOCKFILE_MAX_BYTES if is_package_lock(path) else MAX_SOURCE_BYTES
+
 def is_cleared_path(path):
     return is_source(path) or is_dockerfile(path) or is_compose(path) or is_package_lock(path)
+
+ENV_PUBLIC_NUM = re.compile(r'^-?\d{1,8}(?:\.\d{1,4})?(?:ms|s|m|h|d|kb|mb|gb|k|M|G)?$')
+ENV_PUBLIC_HOST = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$|^localhost(?::\d{1,5})?$')
+ENV_PUBLIC_URL = re.compile(
+    r'^(?:(?:https?|wss?|postgres(?:ql)?|mysql|redis|mongodb)://[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9_./-]*)?'
+    r'|sqlite:///(?!.*\.\.)[A-Za-z0-9_./-]+)$'
+)
+ENV_PUBLIC_WORD = re.compile(r'^[A-Za-z0-9_./-]+(?::\d{1,5})?$')
+
+def is_safe_public_env_value(inner):
+    """Strict allowlist for public non-secret config values in .env.example."""
+    if not inner or len(inner) > 128:
+        return False
+    if any(c in inner for c in '$`;|&<>@?\\'):
+        return False
+    if inner.lower() in ('true', 'false', 'yes', 'no', 'on', 'off'):
+        return True
+    if ENV_PUBLIC_NUM.fullmatch(inner) or ENV_PUBLIC_HOST.fullmatch(inner):
+        return True
+    if ',' in inner:
+        parts = [p.strip() for p in inner.split(',')]
+        return bool(parts) and all(ENV_PUBLIC_URL.fullmatch(p) for p in parts)
+    if ENV_PUBLIC_URL.fullmatch(inner):
+        return True
+    if '..' in inner or len(inner) > 64 or not ENV_PUBLIC_WORD.fullmatch(inner):
+        return False
+    folded = inner.casefold()
+    if SENSITIVE_NAME.search(folded) or BLOCKED.search(folded):
+        return False
+    if sum(c.isdigit() for c in inner) > 4:
+        return False
+    words = re.findall(r'[A-Za-z0-9]+', inner)
+    return bool(words) and all(wordy(w) for w in words)
+
+def render_env_template(text, key=None):
+    """Validate an entire .env.example file strictly and return canonical safe lines."""
+    # Run all hard non-label checks across every escape layer first.
+    check_text(text, key, labels=False)
+    if LOCKFILE_QUERY_AUTH.search(text):
+        raise SensitiveData('ENV_TEMPLATE', 0)
+    out = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped:
+            out.append('')
+            continue
+        if stripped.startswith('#'):
+            check_text(raw, key)
+            if not quiet(raw):
+                raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+            out.append('#')
+            continue
+        m = re.fullmatch(r'[ \t]*(?:export[ \t]+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?P<val>.*)', raw)
+        if not m:
+            raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+        name = m.group('name')
+        val = m.group('val').rstrip(' \t')
+        if val.endswith('\\'):
+            raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+        if val and val[0] not in ('"', "'") and re.search(r'[ \t]+#', val):
+            val, comment = re.split(r'(?=[ \t]+#)', val, maxsplit=1)
+            check_text(comment, key)
+            if not quiet(comment):
+                raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+            val = val.rstrip(' \t')
+        if val and val[0] in ('"', "'"):
+            q = val[0]
+            if len(val) < 2 or val[-1] != q or '\\' in val[1:-1] or q in val[1:-1]:
+                raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+            quoted, inner = q, val[1:-1]
+        else:
+            if any(c in val for c in ('"', "'", '\\')):
+                raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+            quoted, inner = '', val
+        if inner == '':
+            out.append(f'{name}=""')
+            continue
+        if quoted != "'" and PURE_ENV_REF.fullmatch(inner):
+            ref = inner.lstrip('$').strip('{}')
+            out.append(f'{name}=${{{ref}}}')
+            continue
+        if is_sensitive_env_name(name) or LABEL.match(name + '=x'):
+            raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+        if not is_safe_public_env_value(inner):
+            raise SensitiveData('ENV_TEMPLATE', 0, lineno)
+        check_text(f'{name}={inner}', key)
+        out.append(f'{name}={inner}')
+    return out
+
+def present_text(text, path):
+    """Canonical safe presentation for .env.example (comments redacted, empty normalized); raw for others."""
+    if not text or not is_env_example(path):
+        return text
+    rendered = '\n'.join(render_env_template(text))
+    return rendered + ('\n' if text.endswith('\n') else '')
 
 def _split_docker_assigns(rest):
     """Parse KEY=VALUE pairs from a Dockerfile ENV/ARG line. Returns list of (key, val) or None."""
@@ -1091,6 +1197,9 @@ def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=T
     """path marks the whole text as a source file. code finds source inside other text.
     labels=False keeps only the token, DSN and session-key rules."""
     if not isinstance(text,str): raise SensitiveData('TYPE',0)
+    if path and labels and is_env_example(path):
+        render_env_template(text,key)
+        return text
     if code is None:
         code=(lambda v:code_labels(v,path)) if path else diff_labels if implementation else None
     view=masked=text  # masked hides accepted source labels from the deeper layers.
@@ -1167,18 +1276,19 @@ def screen(value,key,cleared):
     check_values(value,key,labels=False)
     check_values(without_cleared(value,cleared),key)
 
-def check_path(path, allow_root=False, file=False):
+def check_path(path, allow_root=False, file=False, maybe_file=False):
     if not isinstance(path,str) or not path or len(path.encode('utf-8','surrogatepass'))>512: raise denied('PATH_POLICY','PATH_SYNTAX')
     if path=='.' and allow_root: return path
     if path=='.' or path.startswith(('/','-',':','~')) or '\\' in path or re.match(r'^[a-zA-Z]:',path) or any(c in path for c in '*?[]\x00') or any(ord(c)<32 or ord(c)==127 or 0xd800<=ord(c)<=0xdfff for c in path): raise denied('PATH_POLICY','PATH_SYNTAX')
     parts=path.split('/')
     for i,part in enumerate(parts):
         if not part or part in ('.','..'): raise denied('PATH_POLICY','PATH_SYNTAX')
-        safe_name(part,is_dir=(i<len(parts)-1) or not file)
+        last=i==len(parts)-1
+        safe_name(part,is_dir=(not last) or not file,allow_env_example=last and (file or maybe_file) and part=='.env.example')
     # Only HTML templates, never arbitrary Jinja inputs such as deployment configs.
     if file and not (os.path.splitext(path)[1].lower() in ALLOWED
                      or path.lower().endswith('.html.j2')
-                     or os.path.basename(path) in ('Dockerfile','Makefile','LICENSE')):
+                     or os.path.basename(path) in ALLOWED_BASENAMES):
         raise denied('UNSUPPORTED_TYPE','EXTENSION')
     return path
 
@@ -1255,7 +1365,7 @@ def open_under_root(root, path, directory=False):
         else:
             if not stat.S_ISREG(s.st_mode): raise denied('FILE_POLICY','NOT_REGULAR')
             if s.st_nlink!=1: raise denied('FILE_POLICY','HARDLINK')
-            if s.st_size>524288: raise denied('FILE_TOO_LARGE','SIZE',size=s.st_size)
+            if s.st_size>max_source_bytes(path): raise denied('FILE_TOO_LARGE','SIZE',size=s.st_size)
         return fd
     except BaseException: os.close(fd); raise
 
@@ -1277,15 +1387,16 @@ def checked_source(data,check_source,path=None):
         raise denied(reason,e.rule,e.line) from None
 
 def read_text(root,path,check_source=check_text,scan=None):
+    limit=max_source_bytes(path)
     fd=open_under_root(root,path)
     try:
         before=os.fstat(fd)
-        if before.st_size>524288: raise denied('FILE_TOO_LARGE','SIZE',size=before.st_size)
+        if before.st_size>limit: raise denied('FILE_TOO_LARGE','SIZE',size=before.st_size)
         if scan: scan.file(before.st_size)
         data=read_exact(fd,before.st_size)
         after=os.fstat(fd)
         if before.st_nlink!=1 or after.st_nlink!=1: raise denied('FILE_POLICY','HARDLINK')
-        if len(data)>524288: raise denied('FILE_TOO_LARGE','SIZE',size=len(data))
+        if len(data)>limit: raise denied('FILE_TOO_LARGE','SIZE',size=len(data))
         if before.st_size!=after.st_size or before.st_mtime_ns!=after.st_mtime_ns: raise denied('FILE_POLICY','FILE_CHANGED')
         if b'\0' in data: raise denied('UNSUPPORTED_CONTENT','NUL')
         return checked_source(data,check_source,path)
@@ -1412,7 +1523,9 @@ def validate_object(name,obj):
         if typ in ('str','query') and (not isinstance(v,str) or not v or len(v.encode('utf-8','surrogatepass'))>(512 if typ=='str' else 128)): raise Fail('BAD_ARGS')
         if typ=='query' and ('\n' in v or '\r' in v): raise Fail('BAD_ARGS')
         out[k]=v
-    if 'path' in out: check_path(out['path'],allow_root=name in ('list','grep','git_status'),file=name in ('read','git_diff'))
+    if 'path' in out:
+        check_path(out['path'],allow_root=name in ('list','grep','git_status'),
+                   file=name in ('read','git_diff'),maybe_file=name in ('grep','git_status'))
     if 'query' in out: check_text(out['query'],path=QUERY_PATH)
     return out
 
@@ -1472,6 +1585,14 @@ def entries_under(root,path,scan,recursive=False,depth=0):
         for name in scan.names(fd):
             p=name if path=='.' else path+'/'+name
             with scan.skip_unsafe():
+                if name=='.env.example':
+                    meta=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                    if stat.S_ISREG(meta.st_mode) and meta.st_nlink==1:
+                        check_path(p,file=True)
+                        yield p,'file'
+                    else:
+                        check_path(p)
+                    continue
                 check_path(p)
                 meta=os.stat(name,dir_fd=fd,follow_symlinks=False)
                 if stat.S_ISDIR(meta.st_mode):
@@ -1493,7 +1614,7 @@ def list_entries(root,args):
     return pack_result(out,args['offset'],args['limit'],8192,extra={'partial':scan.partial})
 
 def read_lines(root,args,check_source=check_text):
-    lines=read_text(root,args['path'],check_source).splitlines()
+    lines=present_text(read_text(root,args['path'],check_source),args['path']).splitlines()
     start=args['start']-1
     records=[dict(line=i+1,text=lines[i]) for i in range(start,min(len(lines),start+args['limit']+1))]
     return pack_result(records,0,args['limit'],16384,'start',base=start+1)
@@ -1502,15 +1623,19 @@ def grep_text(root,args,check_source=check_text):
     scan=Scan()
     hits=[]
     path=args['path']
-    try: paths=sorted((p for p,_ in entries_under(root,path,scan,True)),key=os.fsencode)
-    except NotADirectoryError:
+    if is_env_example(path):
         os.close(open_under_root(root,path))
         paths=[path]
+    else:
+        try: paths=sorted((p for p,_ in entries_under(root,path,scan,True)),key=os.fsencode)
+        except NotADirectoryError:
+            os.close(open_under_root(root,path))
+            paths=[path]
     q=args['query'] if args['case_sensitive'] else args['query'].casefold()
     skip=args['offset']
     for p in paths:
         with scan.skip_unsafe():
-            text=read_text(root,p,check_source,scan=scan)
+            text=present_text(read_text(root,p,check_source,scan=scan),p)
             if len(hits)>args['limit']: continue
             for i,line in enumerate(text.splitlines(),1):
                 target=line if args['case_sensitive'] else line.casefold()
@@ -1642,12 +1767,13 @@ def git_maps(root):
     return fmt,parse(git_read(root,['ls-tree','-rz','HEAD']),True),parse(git_read(root,['ls-files','--stage','-z']))
 
 def blob(root,oid,check_source=check_text,path=None):
+    limit=max_source_bytes(path)
     size=git_read(root,['cat-file','-s',oid],64)
     try: n=int(size)
     except ValueError: raise Fail('GIT_UNAVAILABLE') from None
     if n<0: raise denied('FILE_POLICY','GIT_BLOB')
-    if n>524288: raise denied('FILE_TOO_LARGE','SIZE',size=n)
-    data=git_read(root,['cat-file','blob',oid],524288)
+    if n>limit: raise denied('FILE_TOO_LARGE','SIZE',size=n)
+    data=git_read(root,['cat-file','blob',oid],limit)
     if len(data)!=n: raise Fail('GIT_UNAVAILABLE')
     if b'\0' in data: raise denied('UNSUPPORTED_CONTENT','NUL')
     return checked_source(data,check_source,path)
@@ -1698,6 +1824,8 @@ def git_diff(root,args,check_source=check_text):
         if p not in index and disk is None: raise Fail('NOT_FOUND')
         left=blob(root,index[p][1],check_source,p) if p in index else ''
         right=read_text(root,p,check_source) if disk else ''
+    left=present_text(left,p)
+    right=present_text(right,p)
     lines=difflib.unified_diff(left.splitlines(keepends=True),right.splitlines(keepends=True),fromfile='a',tofile='b',lineterm='')
     out=[]
     for i,line in enumerate(lines,1):
@@ -2277,7 +2405,7 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
         room=POST_LIMIT-8192-len(enc(body))-len(enc(intro))
         for number,path in enumerate(contract.get('context',()),1):
             try:
-                text=read_text(root,check_path(path,file=True),check_source)
+                text=present_text(read_text(root,check_path(path,file=True),check_source),path)
                 lines=[dict(line=i,text=line) for i,line in enumerate(text.splitlines(),1)]
                 item=evidence_item('read',dict(path=path),dict(ok=True,data=lines))
                 room-=len(enc(item))+1

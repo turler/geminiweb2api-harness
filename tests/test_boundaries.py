@@ -279,3 +279,36 @@ class Boundaries(Offline):
                 (self.tree / target).write_text(body)
                 res = self.probe(path=target, start=1, limit=1)
                 self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+    def test_env_real_variants_and_links_never_opened(self):
+        # Harmless real .env variants must still NEVER be opened.
+        for name in ('.env', '.env.local', '.env.production', '.env.development',
+                     '.env.example.local', '.env.example.bak', '.envrc', '.ENV.EXAMPLE',
+                     '\uff0eenv.example'):
+            p = self.tree / name
+            p.write_text('PROFILE_LIMIT=5\n')
+            self.forbidden.add(p)
+            with self.subTest(name=name):
+                res = self.probe(path=name)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'PATH_POLICY', 'retryable': False})
+                self.assertNotIn(name, self.attempts)
+
+        # Symlink or hardlink named .env.example pointing to .env must be denied before open.
+        real_env = self.tree / '.env'
+        real_env.write_text('DB_PASS=' + self.bait() + '\n')
+        sym = self.tree / '.env.example'
+        sym.symlink_to(real_env)
+        self.assertEqual(self.probe(path='.env.example')['error'],
+                         {'code': 'DENIED', 'reason': 'FILE_POLICY', 'retryable': False})
+        sym.unlink()
+        os.link(real_env, sym)
+        self.assertEqual(self.probe(path='.env.example')['error'],
+                         {'code': 'DENIED', 'reason': 'FILE_POLICY', 'retryable': False})
+        sym.unlink()
+        # Directory named .env.example must be denied and never traversed.
+        sym.mkdir()
+        (sym / 'a.txt').write_text(self.bait())
+        self.forbidden.add(sym / 'a.txt')
+        self.assertEqual(self.probe(path='.env.example/a.txt')['error'],
+                         {'code': 'DENIED', 'reason': 'PATH_POLICY', 'retryable': False})
+        self.assertNotIn('.env.example', [e['path'] for e in self.probe('list')['data']])

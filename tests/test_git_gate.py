@@ -160,3 +160,69 @@ class GitGate(Offline):
                 else:
                     os.kill(pid,signal.SIGKILL)
                     self.fail('child survived')
+
+    def test_large_package_lock_cap_read_and_git_diff_with_baits(self):
+        # Build a realistic > 512 KiB (< 4 MiB) package-lock.json with cookie/js-tokens.
+        def make_lock(version='1.0.0', tail_extra=None):
+            pkgs={'': {'name':'web','version':'1.0.0','dependencies':{'cookie':'^0.6.0','js-tokens':'^4.0.0'}}}
+            pkgs['node_modules/cookie']={'version':'0.6.0','resolved':'https://registry.npmjs.org/cookie/-/cookie-0.6.0.tgz'}
+            for i in range(2400):
+                pkgs[f'node_modules/pkg-{i:04d}']={
+                    'version': version if i==0 else '1.0.0',
+                    'resolved': f'https://registry.npmjs.org/pkg-{i:04d}/-/pkg-{i:04d}-1.0.0.tgz',
+                    'integrity': 'sha512-' + 'abcdef0123456789'*4,
+                }
+            if tail_extra:
+                pkgs['node_modules/zzz-last']=tail_extra
+            return __import__('json').dumps({'name':'web','lockfileVersion':3,'packages':pkgs},indent=2)+'\n'
+
+        lock=self.tree/'package-lock.json'
+        text_v1=make_lock('1.0.0')
+        self.assertGreater(len(text_v1.encode()), 524288)
+        self.assertLess(len(text_v1.encode()), 4194304)
+        lock.write_text(text_v1)
+        self.commit('add lockfile')
+
+        # Clean large package-lock.json is readable, status-clean, and diffable across HEAD/index/worktree.
+        res=self.query('read',path='package-lock.json',start=1,limit=10)
+        self.assertTrue(res['ok'],res)
+        self.assertEqual(res['data'][1]['text'],'  "name": "web",')
+
+        lock.write_text(make_lock('1.0.1'))
+        status=self.query('git_status')
+        self.assertFalse(status['partial'])
+        self.assertEqual(status['data'],[{'path':'package-lock.json','x':' ','y':'M'}])
+        diff=self.query('git_diff',path='package-lock.json',staged=False)
+        self.assertTrue(diff['ok'],diff)
+        self.assertTrue(any('1.0.1' in row['text'] for row in diff['data']))
+
+        self.git('add','package-lock.json')
+        staged=self.query('git_diff',path='package-lock.json',staged=True)
+        self.assertTrue(staged['ok'],staged)
+        self.assertTrue(any('1.0.1' in row['text'] for row in staged['data']))
+
+        # Secret at the very end of the >512KiB lockfile must block read(start=1,limit=5) AND git_diff!
+        bait=self.bait()
+        lock.write_text(make_lock('1.0.2', {'version':'1.0.0','resolved':f'https://user:{bait}@registry.internal/z.tgz'}))
+        self.assertEqual(self.query('read',path='package-lock.json',start=1,limit=5)['error'],
+                         {'code':'DENIED','reason':'CONTENT_POLICY','retryable':False})
+        self.assertEqual(self.query('git_diff',path='package-lock.json',staged=False)['error'],
+                         {'code':'DENIED','reason':'CONTENT_POLICY','retryable':False})
+
+        # Secret only in the OLD git blob (now clean in worktree) must still block git_diff!
+        self.git('add','package-lock.json')
+        self.git('commit','-qm','old-secret')
+        lock.write_text(make_lock('1.0.3'))
+        self.assertEqual(self.query('git_diff',path='package-lock.json',staged=False)['error'],
+                         {'code':'DENIED','reason':'CONTENT_POLICY','retryable':False})
+        self.git('add','package-lock.json')
+        self.assertEqual(self.query('git_diff',path='package-lock.json',staged=True)['error'],
+                         {'code':'DENIED','reason':'CONTENT_POLICY','retryable':False})
+
+        # Non-package-lock JSON > 512 KiB stays denied with FILE_TOO_LARGE, and package-lock.json > 4 MiB is FILE_TOO_LARGE.
+        (self.tree/'big.json').write_text('{'+'"a":1,'*90000+'"z":1}\n')
+        self.assertEqual(self.query('read',path='big.json',start=1,limit=1)['error'],
+                         {'code':'DENIED','reason':'FILE_TOO_LARGE','retryable':False})
+        lock.write_text(' '*(4194305))
+        self.assertEqual(self.query('read',path='package-lock.json',start=1,limit=1)['error'],
+                         {'code':'DENIED','reason':'FILE_TOO_LARGE','retryable':False})

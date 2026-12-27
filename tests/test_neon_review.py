@@ -284,3 +284,69 @@ class NeonReview(Offline):
                 (self.tree / 'package-lock.json').write_text(bad_lock)
                 res = self.query('read', path='package-lock.json', start=1, limit=2)
                 self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+    def test_env_example_and_dockerfile_variants(self):
+        bait = self.bait()
+        # Clean .env.example is listed, readable, greppable; comments are redacted and empty normalized.
+        clean_env = (
+            '# Internal setup note\n'
+            'API_TOKEN=\n'
+            'API_SECRET=""\n'
+            'DB_PASS=\'\'\n'
+            'JWT_KEY=${JWT_KEY}\n'
+            'PROFILE_LIMIT=5\n'
+            'NODE_ENV=development\n'
+            'NEXT_PUBLIC_APP_URL=http://localhost:3000\n'
+        )
+        (self.tree / '.env.example').write_text(clean_env)
+        listed = [e['path'] for e in self.query('list')['data']]
+        self.assertIn('.env.example', listed)
+        read = self.query('read', path='.env.example')
+        self.assertTrue(read['ok'], read)
+        lines = [r['text'] for r in read['data']]
+        self.assertEqual(lines, [
+            '#',
+            'API_TOKEN=""',
+            'API_SECRET=""',
+            'DB_PASS=""',
+            'JWT_KEY=${JWT_KEY}',
+            'PROFILE_LIMIT=5',
+            'NODE_ENV=development',
+            'NEXT_PUBLIC_APP_URL=http://localhost:3000',
+        ])
+        self.assertNotIn('Internal setup note', '\n'.join(lines))
+        grep_hit = self.query('grep', path='.env.example', query='PROFILE_LIMIT')
+        self.assertEqual(grep_hit['data'][0]['line'], 6)
+        grep_comment = self.query('grep', path='.env.example', query='Internal setup')
+        self.assertEqual(grep_comment['data'], [])
+
+        # Bait / fallback / DSN / unknown syntax in .env.example blocks the ENTIRE file.
+        for bad_env in (
+            f'PROFILE_LIMIT=5\nAPI_TOKEN={bait}\n',
+            f'PROFILE_LIMIT=5\nDB_PASS={bait}\n',
+            f'PROFILE_LIMIT=5\nDB_PASS=postgres\n',
+            f'PROFILE_LIMIT=5\nAPI_TOKEN=${{API_TOKEN:-{bait}}}\n',
+            f'PROFILE_LIMIT=5\nDATABASE_URL=postgres://user:{bait}@db:5432/app\n',
+            f'PROFILE_LIMIT=5\nSOME_VAR={bait}\n',
+            f'PROFILE_LIMIT=5\n# leaked {bait}\n',
+            'PROFILE_LIMIT=5\nMULTI="line1\\\nline2"\n',
+            'PROFILE_LIMIT=5\nCMD=$(whoami)\n',
+        ):
+            with self.subTest(bad_env=bad_env):
+                (self.tree / '.env.example').write_text(bad_env)
+                res = self.query('read', path='.env.example', start=1, limit=1)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+        # Dockerfile.dev and Dockerfile.prod clean + bait
+        for df_name in ('Dockerfile.dev', 'Dockerfile.prod'):
+            (self.tree / df_name).write_text('FROM node:20-alpine\nARG NODE_ENV=production\nENV PORT 3000\n')
+            res = self.query('read', path=df_name)
+            self.assertTrue(res['ok'], res)
+            (self.tree / df_name).write_text(f'FROM node:20-alpine\nENV APP_TOKEN {bait}\n')
+            res = self.query('read', path=df_name, start=1, limit=1)
+            self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+        # Verify --debug-raw also never leaks bait when a bad response occurs alongside a denied file.
+        (self.tree / '.env.example').write_text(f'DB_PASS={bait}\n')
+        self.observe([batch(tool(), tool('b', path='.env.example')), GOOD], 'DONE', 2, flags=['--debug-raw'])
+        self.assertEqual(self.results('a', 'b')[1]['error']['reason'], 'CONTENT_POLICY')

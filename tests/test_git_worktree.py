@@ -1,0 +1,178 @@
+"""Git gate integration tests with disposable, registered worktrees."""
+import os
+from unittest.mock import patch
+
+from offline import GOOD, Offline, batch, h, snapshot, tool
+
+
+class LinkedWorktree(Offline):
+    def setUp(self):
+        super().setUp()
+        self.commit()
+        self.main = self.tree
+        self.common = self.main / '.git'
+        linked = self.base / 'review'
+        self.git('worktree', 'add', '-q', '-b', 'review', linked)
+        self.tree = linked
+        self.dotgit = linked / '.git'
+        self.admin = self.common / 'worktrees' / 'review'
+        self.config = self.common / 'config'
+
+    def query(self, name='git_status', **args):
+        self.observe([batch(tool(), tool('b', name, **args)), GOOD], 'DONE', 2)
+        return self.results('a', 'b')[1]
+
+    def rejected(self, reason=None):
+        result = self.query('git_log')
+        self.assertFalse(self.children)
+        self.assertEqual(result['error']['code'], 'GIT_UNAVAILABLE')
+        if reason:
+            self.assertEqual(result['error']['reason'], reason)
+
+    def test_linked_head_index_disk_and_main(self):
+        self.git('config', 'branch.review.vscode-merge-base', 'origin/main')
+        path = self.tree / 'a.txt'
+        path.write_text('linked\n')
+        self.git('commit', '-qam', 'linked only')
+        path.write_text('staged\n')
+        self.git('add', 'a.txt')
+        path.write_text('disk\n')
+        before = snapshot(self.main)
+        status = self.query()
+        self.assertTrue(status['ok'], status)
+        self.assertEqual(status['data'], [dict(path='a.txt', x='M', y='M')])
+        for staged, old, new in ((True, 'linked', 'staged'), (False, 'staged', 'disk')):
+            result = self.query('git_diff', path='a.txt', staged=staged)
+            lines = [row['text'] for row in result['data']]
+            self.assertEqual(lines[-2:], ['-' + old + '\n', '+' + new + '\n'])
+        self.assertEqual(self.query('git_log')['data'][0]['subject'], 'linked only')
+        self.assertEqual(snapshot(self.main), before)
+        self.tree = self.main
+        self.assertEqual(self.query()['data'], [])
+        self.assertEqual(self.query('git_log')['data'][0]['subject'], 'fixture')
+
+    def test_relative_gitfile_and_unrelated_metadata(self):
+        self.dotgit.write_text('gitdir: ' + os.path.relpath(self.admin, self.tree) + '\n')
+        (self.admin / 'gitdir').write_text(os.path.relpath(self.dotgit, self.admin) + '\n')
+        (self.admin / 'commondir').write_text(str(self.common) + '\n')
+        self.git('worktree', 'add', '-q', '--detach', self.base / 'other')
+        for name in ('hooks', 'gk', 'kilo', 'worktrees/other'):
+            directory = self.common / name
+            directory.mkdir(exist_ok=True)
+            (directory / 'ignored').symlink_to(self.base / 'missing')
+            self.forbidden.add(directory)
+        self.assertTrue(self.query('git_log')['ok'])
+
+    def test_secrets_in_head_index_disk_subject_and_path(self):
+        path = self.tree / 'data.txt'
+        secret = 'password="' + self.bait() + '"\n'
+        path.write_text(secret)
+        hidden = self.tree / '.env'
+        hidden.write_text('safe\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', self.bait() + ' config.json')
+        hidden.unlink()
+        path.write_text('clean\n')
+        self.assertEqual(self.query('git_log')['data'][0]['subject'], '[filtered]')
+        status = self.query()
+        self.assertTrue(status['partial'])
+        self.assertEqual([r['path'] for r in status['data']], ['data.txt'])
+        for content in ('clean\n', secret):
+            path.write_text(content)
+            for staged in (False, True):
+                if staged:
+                    self.git('add', 'data.txt')
+                result = self.query('git_diff', path='data.txt', staged=staged)
+                self.assertEqual(result['error']['code'], 'DENIED')
+            if content != secret:
+                self.git('commit', '-qm', 'clean')
+
+    def test_config_rejected_before_git(self):
+        original = self.config.read_text()
+        for setting in ('[include]\n path', '[includeIf "gitdir:*"]\n path',
+                        '[core]\n fsmonitor', '[filter "demo"]\n process',
+                        '[core "extra"]\n bare', '[diff "demo"]\n textconv',
+                        '[remote "origin"]\n promisor', '[branch "review"]\n unknown'):
+            with self.subTest(setting=setting):
+                value = 'false' if setting.endswith(' bare') else self.bait()
+                self.config.write_text(original + setting + ' = ' + value + '\n')
+                self.rejected('CONFIG_POLICY')
+
+    def test_unsupported_stores(self):
+        for name in ('objects/info/alternates', 'objects/info/http-alternates',
+                     'objects/pack/x.promisor', 'info/grafts', 'shallow',
+                     'config.worktree', 'commondir', 'worktrees/review/config.worktree'):
+            with self.subTest(name=name):
+                path = self.common / name
+                path.touch()
+                try:
+                    self.rejected('METADATA_POLICY')
+                finally:
+                    path.unlink()
+
+    def test_redirects_and_backlink(self):
+        self.git('worktree', 'add', '-q', '--detach', self.base / 'other')
+        alias = self.base / 'alias'
+        alias.symlink_to(self.main)
+        for path, value in (
+            (self.dotgit, 'gitdir: ../tree/.git/worktrees/other'),
+            (self.dotgit, 'gitdir: ../alias/.git/worktrees/review'),
+            (self.dotgit, 'gitdir: ../alias/../tree/.git/worktrees/review'),
+            (self.dotgit, 'gitdir: ../tree/.git'),
+            (self.dotgit, 'gitdir: ' + str(self.admin) + '\nextra'),
+            (self.admin / 'commondir', '../../../..'),
+            (self.admin / 'commondir', str(alias / '.git')),
+            (self.admin / 'gitdir', str(self.base / 'other/.git')),
+        ):
+            with self.subTest(path=path, value=value):
+                original = path.read_text()
+                path.write_text(value + '\n')
+                try:
+                    self.rejected('WORKTREE_LAYOUT')
+                finally:
+                    path.write_text(original)
+
+    def test_links_and_writable_metadata(self):
+        for path in (self.dotgit, self.admin / 'commondir', self.admin / 'gitdir',
+                     self.config, self.admin / 'index', self.admin / 'HEAD',
+                     self.common / 'worktrees', self.admin, self.common):
+            with self.subTest(path=path):
+                mode = path.stat().st_mode
+                path.chmod(mode | 0o020)
+                self.rejected()
+                path.chmod(mode)
+                moved = path.rename(self.base / 'moved')
+                path.symlink_to(moved)
+                self.rejected()
+                path.unlink()
+                moved.rename(path)
+
+    def test_hardlinks_and_external_mounts(self):
+        for path in (self.dotgit, self.admin / 'commondir', self.admin / 'gitdir',
+                     self.config, self.admin / 'index'):
+            with self.subTest(path=path):
+                link = self.base / 'hardlink'
+                os.link(path, link)
+                try:
+                    self.rejected()
+                finally:
+                    link.unlink()
+        mounts = h.verified_mounts() + (str(self.common / 'objects'),)
+        with patch.object(h, 'verified_mounts', return_value=mounts):
+            self.rejected('WORKTREE_LAYOUT')
+
+    def test_git_files_cannot_be_directories(self):
+        for path in (self.admin / 'HEAD', self.admin / 'index', self.common / 'packed-refs'):
+            with self.subTest(path=path):
+                moved = path.rename(self.base / 'original') if path.exists() else None
+                path.mkdir()
+                try:
+                    self.rejected('METADATA_POLICY')
+                finally:
+                    path.rmdir()
+                    if moved:
+                        moved.rename(path)
+
+    def test_public_reason_is_closed(self):
+        error = h.error_result('GIT_UNAVAILABLE', reason=self.bait())['error']
+        self.assertEqual(error, {'code': 'GIT_UNAVAILABLE', 'reason': 'GIT_READ'})

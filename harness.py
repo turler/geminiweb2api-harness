@@ -1659,60 +1659,139 @@ def dispatch(root,name,args,check_source):
 
 DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
 
-def git_base(root):
-    scan=Scan()
-    dev=os.fstat(root).st_dev
-    def inspect(fd,prefix='',depth=0):
-        if depth>20: raise Fail('GIT_UNAVAILABLE')
-        for name in scan.names(fd):
-            rel=prefix+name
-            meta=os.stat(name,dir_fd=fd,follow_symlinks=False)
-            if (meta.st_dev!=dev or meta.st_uid!=os.getuid() or meta.st_mode & 0o022
-                or rel in ('objects/info/alternates','objects/info/http-alternates','commondir',
-                           'shallow','objects/info/packs','config.worktree','worktrees','info/grafts')
-                or name.endswith('.promisor')):
-                raise Fail('GIT_UNAVAILABLE')
-            if stat.S_ISDIR(meta.st_mode):
-                sub=os.open(name,DIR_FLAGS,dir_fd=fd)
-                try: inspect(sub,rel+'/',depth+1)
-                finally: os.close(sub)
-            elif not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1:
-                raise Fail('GIT_UNAVAILABLE')
+GIT_REASONS=frozenset(('WORKTREE_LAYOUT','METADATA_POLICY','CONFIG_POLICY','GIT_READ'))
+
+def check_git_meta(meta,dev):
+    if (meta.st_dev!=dev or meta.st_uid!=os.getuid() or meta.st_mode&0o022
+        or not (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode) and meta.st_nlink==1)):
+        raise Fail('GIT_UNAVAILABLE')
+
+@contextlib.contextmanager
+def git_directory(parent,name,dev):
+    fd=os.open(name,DIR_FLAGS,dir_fd=parent)
     try:
-        gitfd=os.open('.git',DIR_FLAGS,dir_fd=root)
-        try:
-            meta=os.fstat(gitfd)
-            if meta.st_dev!=dev or meta.st_uid!=os.getuid() or meta.st_mode&0o022:
+        check_git_meta(os.fstat(fd),dev)
+        yield fd
+    finally: os.close(fd)
+
+def git_metadata_text(parent,name,dev,limit):
+    meta=os.stat(name,dir_fd=parent,follow_symlinks=False)
+    check_git_meta(meta,dev)
+    if not stat.S_ISREG(meta.st_mode) or meta.st_size>limit: raise Fail('GIT_UNAVAILABLE')
+    fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=parent)
+    try:
+        opened=os.fstat(fd)
+        check_git_meta(opened,dev)
+        if not os.path.samestat(meta,opened) or opened.st_size!=meta.st_size: raise Fail('GIT_UNAVAILABLE')
+        return read_exact(fd,opened.st_size).decode()
+    finally: os.close(fd)
+
+def git_link(parent,name,dev,base,prefix=''):
+    line=git_metadata_text(parent,name,dev,4096).removesuffix('\n').removesuffix('\r')
+    if not line.startswith(prefix): raise Fail('GIT_UNAVAILABLE')
+    path=line[len(prefix):]
+    # Only leading .. components may be collapsed. Never erase a symlink/.. hop.
+    if (not path or any(ord(c)<32 for c in path) or path.startswith('//')
+        or os.path.normpath(path)!=path):
+        raise Fail('GIT_UNAVAILABLE')
+    return os.path.normpath(os.path.join(base,path))
+
+@contextlib.contextmanager
+def linked_git_dirs(root,dev):
+    checkout=os.readlink('/proc/self/fd/'+str(root))
+    target=git_link(root,'.git',dev,checkout,'gitdir: ')
+    common,worktrees,entry=target.rsplit('/',2)
+    if os.path.basename(common)!='.git' or worktrees!='worktrees' or not entry:
+        raise Fail('GIT_UNAVAILABLE')
+    check_mount_path(common,verified_mounts(),root=True)
+    # Walk every external component without following links. Only a trusted
+    # sticky ancestor (e.g. /tmp) may be writable by other users.
+    fd=os.open('/',DIR_FLAGS)
+    try:
+        for part in os.path.dirname(common).strip('/').split('/'):
+            if not part: continue
+            nxt=os.open(part,DIR_FLAGS,dir_fd=fd)
+            os.close(fd)
+            fd=nxt
+            meta=os.fstat(fd)
+            if meta.st_uid not in (0,os.getuid()) or meta.st_mode&0o022 and not meta.st_mode&stat.S_ISVTX:
                 raise Fail('GIT_UNAVAILABLE')
-            inspect(gitfd)
-            cfg=os.open('config',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=gitfd)
-            try:
-                size=os.fstat(cfg).st_size
-                if size>1048576: raise Fail('GIT_UNAVAILABLE')
-                text=read_exact(cfg,size).decode()
-            finally: os.close(cfg)
-            section=None
-            allowed={'core':('repositoryformatversion','bare','filemode','logallrefupdates','ignorecase','symlinks','autocrlf','precomposeunicode'),
-                     'extensions':('objectformat',),'user':('name','email'),
-                     'remote':('url','fetch','pushurl'),'branch':('remote','merge','rebase')}
-            for line in text.splitlines():
-                line=line.strip().lower()
-                if not line or line.startswith(('#',';')): continue
-                if '\\' in line: raise Fail('GIT_UNAVAILABLE')
-                if line.startswith('['):
-                    m=re.fullmatch(r'\[(core|user|extensions|remote|branch)(?: "[^"]+")?\]',line)
-                    if not m: raise Fail('GIT_UNAVAILABLE')
-                    section=m[1]
-                else:
-                    name,eq,value=line.partition('=')
-                    if not eq or name.strip() not in allowed.get(section,()): raise Fail('GIT_UNAVAILABLE')
-                    if name.strip()=='bare' and value.strip()!='false': raise Fail('GIT_UNAVAILABLE')
-        finally: os.close(gitfd)
+        with git_directory(fd,'.git',dev) as shared, \
+             git_directory(shared,'worktrees',dev) as registry, \
+             git_directory(registry,entry,dev) as admin:
+            if (git_link(admin,'commondir',dev,target)!=common or
+                git_link(admin,'gitdir',dev,target)!=os.path.join(checkout,'.git')):
+                raise Fail('GIT_UNAVAILABLE')
+            yield shared,admin
+    finally: os.close(fd)
+
+def inspect_git_metadata(fd,dev,scan,linked=False,prefix='',depth=0):
+    if depth>20: raise Fail('GIT_UNAVAILABLE')
+    for name in scan.names(fd):
+        rel=prefix+name
+        if (rel in ('objects/info/alternates','objects/info/http-alternates','shallow',
+                    'objects/info/packs','config.worktree','info/grafts')
+            or rel==('config' if linked else 'commondir') or name.endswith('.promisor')):
+            raise Fail('GIT_UNAVAILABLE')
+        # Only the active registration matters. Hooks are overridden and
+        # none of the fixed commands consults another worktree's index.
+        if rel in ('worktrees','hooks','logs'): continue
+        meta=os.stat(name,dir_fd=fd,follow_symlinks=False)
+        if not prefix:
+            if name in ('objects','refs','info'):
+                if not stat.S_ISDIR(meta.st_mode): raise Fail('GIT_UNAVAILABLE')
+            elif name in ('HEAD','index','packed-refs','config') or name.startswith('sharedindex.'):
+                if not stat.S_ISREG(meta.st_mode): raise Fail('GIT_UNAVAILABLE')
+            elif stat.S_ISDIR(meta.st_mode):
+                continue
+        check_git_meta(meta,dev)
+        if stat.S_ISDIR(meta.st_mode):
+            with git_directory(fd,name,dev) as sub:
+                inspect_git_metadata(sub,dev,scan,linked,rel+'/',depth+1)
+
+def check_git_config(text):
+    section=None
+    allowed={'core':('repositoryformatversion','bare','filemode','logallrefupdates','ignorecase','symlinks','autocrlf','precomposeunicode'),
+             'extensions':('objectformat',),'user':('name','email'),
+             'remote':('url','fetch','pushurl'),'branch':('remote','merge','rebase','vscode-merge-base')}
+    for line in text.split('\n'):
+        if '\0' in line: raise Fail('GIT_UNAVAILABLE')
+        line=line.strip(' \t\r').lower()
+        if not line or line.startswith(('#',';')): continue
+        if '\\' in line: raise Fail('GIT_UNAVAILABLE')
+        if line.startswith('['):
+            m=re.fullmatch(r'\[([a-z]+)( "[^"]+")?\]',line)
+            if not m or m[1] not in allowed or (m[2] and m[1] not in ('branch','remote')):
+                raise Fail('GIT_UNAVAILABLE')
+            section=m[1]
+        else:
+            name,eq,value=line.partition('=')
+            if not eq or name.strip() not in allowed.get(section,()): raise Fail('GIT_UNAVAILABLE')
+            if name.strip()=='bare' and value.strip()!='false': raise Fail('GIT_UNAVAILABLE')
+
+def git_base(root):
+    reason='WORKTREE_LAYOUT'
+    try:
+        dev=os.fstat(root).st_dev
+        with contextlib.ExitStack() as stack:
+            meta=os.stat('.git',dir_fd=root,follow_symlinks=False)
+            if stat.S_ISREG(meta.st_mode):
+                shared,admin=stack.enter_context(linked_git_dirs(root,dev))
+            else:
+                shared=stack.enter_context(git_directory(root,'.git',dev))
+                admin=None
+            reason='METADATA_POLICY'
+            scan=Scan()
+            inspect_git_metadata(shared,dev,scan)
+            if admin is not None: inspect_git_metadata(admin,dev,scan,linked=True)
+            reason='CONFIG_POLICY'
+            check_git_config(git_metadata_text(shared,'config',dev,1048576))
         return '/proc/self/fd/'+str(root)
-    except Fail as e:
-        if e.code in ('TOOL_TIMEOUT','TIMEOUT','SCAN_LIMIT'): raise
-        raise Fail('GIT_UNAVAILABLE') from None
-    except (OSError,UnicodeError): raise Fail('GIT_UNAVAILABLE') from None
+    except (Fail,OSError,ValueError) as e:
+        if isinstance(e,Fail) and e.code in ('TOOL_TIMEOUT','TIMEOUT','SCAN_LIMIT'): raise
+        err=Fail('GIT_UNAVAILABLE')
+        err.reason=reason
+        raise err from None
 
 def git_read(root,words,limit=2097152):
     path=git_base(root)
@@ -2225,6 +2304,8 @@ def error_result(code,line=None,reason=None):
     if code=='DENIED':
         error['reason']=reason if reason in DENIED_REASONS else 'FILE_POLICY'
         error['retryable']=False
+    elif code=='GIT_UNAVAILABLE':
+        error['reason']=reason if reason in GIT_REASONS else 'GIT_READ'
     return dict(ok=False,error=error,truncated=False,next=None)
 
 def append_result(body,cid,result,remaining,*,sent=0,cursor=None,base=0):

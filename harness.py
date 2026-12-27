@@ -5,6 +5,7 @@ import bisect
 import contextlib
 import datetime
 import difflib
+import errno
 import functools
 import hashlib
 import http.client
@@ -36,6 +37,31 @@ class Fail(Exception):
         self.code, self.exit_code = code, exit_code
         self.retry_after = retry_after
         super().__init__(code)
+
+DENIED_REASONS = frozenset((
+    'UNSUPPORTED_TYPE',
+    'FILE_TOO_LARGE',
+    'PATH_POLICY',
+    'CONTENT_POLICY',
+    'FILE_POLICY',
+    'UNSUPPORTED_CONTENT',
+))
+
+def denied(reason, rule=None, source_line=None, size=None):
+    assert reason in DENIED_REASONS
+    err = Fail('DENIED')
+    err.reason = reason
+    err.rule = rule
+    err.source_line = source_line
+    err.size = size
+    return err
+
+def size_bucket(size):
+    if size is None: return None
+    if size <= 524288: return '<=512KiB'
+    if size <= 1048576: return '512KiB-1MiB'
+    if size <= 4194304: return '1MiB-4MiB'
+    return '>4MiB'
 
 @contextlib.contextmanager
 def absolute_alarm(deadline, code='TIMEOUT'):
@@ -178,8 +204,66 @@ BLOCKED = re.compile(
     r'keys?|cred|auth|service[_-]?accounts?)'
     r'(?=$|[\W_0-9])|\.env|^(?:id_rsa|id_ed25519)|\.(?:pem|key|p12|pfx|jks|kdbx|sqlite\w*|db|log)(?:$|[\W_])')
 # Bare key assignments count too. Keep Rust paths and operators out of that branch.
-LABEL_NAME = (r'(?:(?:api|private|access|signing)[ _-]?keys?|\bkey(?![ \t]*+(?:::|=>|==))|'
-              r'passwords?|passwds?|tokens?|cookies?|credentials?|secrets?)')
+# Every branch must stay strictly O(N) on long hostile inputs (no unbounded leading \w+).
+LABEL_NAME = (
+    r'(?:(?:api|private|access|signing)[ _-]?keys?|\bkey(?![ \t]*+(?:::|=>|==))|'
+    r'passwords?|passwds?|tokens?|cookies?|credentials?|secrets?|'
+    r'(?-i:(?<=[A-Z0-9])_(?:KEY|KEYS|PASS|PWD|SECRET|TOKEN|AUTH|CRED|CREDS))\b|'
+    r'(?<=[A-Za-z0-9])[_-](?:pass|pwd)\b|'
+    r'(?-i:(?<=[a-z0-9])(?:Pass|Pwd))\b|'
+    r'\b(?:secret|jwt|auth|session|master|encrypt(?:ion)?|hmac|client|service|webhook|'
+    r'ssh|tls|ssl|app|admin|db|aws|gcp|azure|stripe|openai|gemini|bearer|license|consumer)'
+    r'[ _-]?keys?(?![ \t]*+(?:::|=>|==))|'
+    r'\b(?:db|pg|sql|mysql|postgres|mongo|redis|smtp|mail|admin|root|auth|user|app|ftp|proxy|api)(?:pass|pwd)\b)'
+)
+SENSITIVE_ENV_END = re.compile(
+    r'(?:^|[_-])(?:pass(?:w(?:or)?d)?|secret|token|cookie|cred(?:ential)?s?|'
+    r'auth(?:[_-]?(?:token|key|pass|secret|pwd))?|'
+    r'(?:api|private|access|signing|secret|jwt|session|master|encrypt(?:ion)?|hmac|client|service|'
+    r'webhook|ssh|tls|ssl|app|admin|db|aws|gcp|azure|stripe|openai|gemini|bearer|license|consumer)[_-]?key|'
+    r'key)s?$|[_-]pwd$|'
+    r'^(?:db|pg|sql|mysql|postgres|mongo|redis|smtp|mail|admin|root|auth|user|app|ftp|proxy|api)(?:pass|pwd)$',
+    re.I)
+SAFE_ENV_META_SUFFIX = re.compile(
+    r'_(?:ttl|timeout|ms|seconds?|mins?|minutes?|hours?|days?|expir(?:y|es(?:_in)?)|'
+    r'max_age|min_len(?:gth)?|max_len(?:gth)?|limit|count|port|host|enabled|disabled|'
+    r'mode|algo(?:rithm)?|issuer|audience|samesite|secure|httponly)$',
+    re.I)
+
+def is_sensitive_env_name(name):
+    if not isinstance(name, str) or not name: return False
+    if SENSITIVE_ENV_END.search(name): return True
+    folded = name.casefold()
+    if SENSITIVE_NAME.search(folded) and not SAFE_ENV_META_SUFFIX.search(folded):
+        return True
+    return False
+
+PURE_ENV_REF = re.compile(r'^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)$')
+
+def is_safe_env_value(raw):
+    """True only for empty values or pure env references (never fallbacks or literals)."""
+    val = raw.strip()
+    if not val or val in ('""', "''", 'null', '~'):
+        return True
+    # Also recognize JSON-escaped empty/ref quotes such as \"\" or \"${VAR}\".
+    unq = re.sub(r'^\\+"(.*)\\+"$', r'"\1"', val)
+    if unq in ('""', "''"):
+        return True
+    if len(unq) >= 2 and unq[0] == unq[-1] and unq[0] in ('"', "'"):
+        inner = unq[1:-1].strip()
+        if not inner: return True
+        return unq[0] == '"' and bool(PURE_ENV_REF.fullmatch(inner))
+    return bool(PURE_ENV_REF.fullmatch(unq))
+
+DOCKER_ENV_LINE = re.compile(
+    r'(?:^|(?<=[\r\n])|(?<=")|(?<=\\n))[-+ \t]*+ENV[ \t]++(?P<var>[A-Z][A-Z0-9_]{0,63})[ \t]++'
+    r'(?P<val>\\*+"[^"\r\n]*+\\*+"|\'[^\'\r\n]*+\'|[^\s"\'\\\r\n][^"\r\n\\]*+)')
+REGISTRY_AUTH = re.compile(
+    r'(?:^|[{\s,/:])["\']?(?:_auth(?:Token)?|authToken|_password|registryAuth|basicAuth)["\']?[ \t]*+[:=][ \t]*+',
+    re.I)
+LOCKFILE_QUERY_AUTH = re.compile(
+    r'[?&](?:auth|token|access_token|api_?key|key|sig|signature|secret|pass(?:word)?|pwd)=[^&\s"\']++',
+    re.I)
 LABEL = re.compile(LABEL_NAME + r"""\s*+["']?\s*+[:=]\s*+""",re.I)
 # Only a complete quoted label with the separator INSIDE the quotes.
 # A quoted field name followed by a separator still introduces a value.
@@ -235,26 +319,33 @@ SAFE_VALUE = re.compile(
 TOKEN = re.compile(
     r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bbearer\s+\S|'
     r'\bauthorization\s*+:\s*+basic\s+\S|\bbasic\s+[a-z0-9+/=]{8,}|'
-    r'(?:sk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[A-Za-z0-9_-]{12,}',re.I)
-DSN = re.compile(r'://[^\s:/@]*+:[^\s/@]++@')
+    r'(?:sk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[A-Za-z0-9_-]{12,}|'
+    r'\bnpm_[A-Za-z0-9]{20,}',re.I)
+DSN = re.compile(r'://[^\s:/@]*+:[^\s/@]++@|https?://[^\s/"\'@]++@',re.I)
 ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/])')
 
 def safe_name(part):
     name=unicodedata.normalize('NFKC',part)
-    if (any(unicodedata.category(c) in ('Cc','Cf','Cs') for c in name) or '/' in name or '\\' in name
-        or SENSITIVE_NAME.search(name.casefold())):
-        raise Fail('DENIED')
+    if any(unicodedata.category(c) in ('Cc','Cf','Cs') for c in name) or '/' in name or '\\' in name:
+        raise denied('PATH_POLICY','PATH_SYNTAX')
+    if SENSITIVE_NAME.search(name.casefold()):
+        raise denied('PATH_POLICY','SENSITIVE_NAME')
     name=re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])','_',name).casefold()
     code=os.path.splitext(name)[1] in ALLOWED- {'.md','.txt','.rst','.json','.toml','.yaml','.yml'}
-    if (name in SKIP or name=='.cache' or name.startswith(('.netrc','.npmrc','.pypirc')) or BLOCKED.search(name)
-        or (name not in ('config.py','settings.py') and
-            re.search(r'(?:^|[\W_])(?:config|settings)',name) and
-            (not code or re.search(r'\.(?:jsonl?|ya?ml|toml|ini|cfg|conf|bak|old|orig|backup)\b',name)))):
-        raise Fail('DENIED')
+    if name in SKIP or name=='.cache':
+        raise denied('PATH_POLICY','SKIP_DIR')
+    if name.startswith(('.netrc','.npmrc','.pypirc')):
+        raise denied('PATH_POLICY','BLOCKED_NAME')
+    if BLOCKED.search(name):
+        raise denied('PATH_POLICY','ENV_POLICY' if '.env' in name else 'BLOCKED_NAME')
+    if (name not in ('config.py','settings.py') and
+        re.search(r'(?:^|[\W_])(?:config|settings)',name) and
+        (not code or re.search(r'\.(?:jsonl?|ya?ml|toml|ini|cfg|conf|bak|old|orig|backup)\b',name))):
+        raise denied('PATH_POLICY','CONFIG_POLICY')
     try: check_text(name)
     except Fail as e:
         if e.code!='SENSITIVE_DATA': raise
-        raise Fail('DENIED') from None
+        raise denied('PATH_POLICY','NAME_CONTENT') from None
 
 class SensitiveData(Fail):
     def __init__(self,rule,layer,line=None):
@@ -625,6 +716,370 @@ def quoted_code_labels(view):
         allowed|={m.start(1)+x for x in code_labels(m[1],'x.ts')}
     return allowed
 
+DOCKERFILE_BASENAMES = frozenset(('Dockerfile', 'Dockerfile.dev', 'Dockerfile.prod'))
+COMPOSE_BASENAME = re.compile(r'^(?:docker-)?compose(?:\.[A-Za-z0-9_-]+)?\.ya?ml$', re.I)
+
+def is_dockerfile(path):
+    return isinstance(path, str) and os.path.basename(path) in DOCKERFILE_BASENAMES
+
+def is_compose(path):
+    return isinstance(path, str) and bool(COMPOSE_BASENAME.match(os.path.basename(path)))
+
+def is_package_lock(path):
+    return isinstance(path, str) and os.path.basename(path) == 'package-lock.json'
+
+def is_cleared_path(path):
+    return is_source(path) or is_dockerfile(path) or is_compose(path) or is_package_lock(path)
+
+def _split_docker_assigns(rest):
+    """Parse KEY=VALUE pairs from a Dockerfile ENV/ARG line. Returns list of (key, val) or None."""
+    pairs_out = []
+    i, n = 0, len(rest)
+    while i < n:
+        while i < n and rest[i] in ' \t': i += 1
+        if i >= n: break
+        m = re.match(r'([A-Za-z_][A-Za-z0-9_]*)=', rest[i:])
+        if not m: return None
+        key = m.group(1)
+        i += m.end()
+        if i < n and rest[i] in ('"', "'"):
+            q = rest[i]; j = i + 1
+            while j < n:
+                if rest[j] == '\\' and q == '"' and j + 1 < n: j += 2; continue
+                if rest[j] == q: j += 1; break
+                j += 1
+            val = rest[i:j]
+            i = j
+        else:
+            j = i
+            while j < n and rest[j] not in ' \t':
+                if rest[j] == '\\' and j + 1 < n: j += 2; continue
+                j += 1
+            val = rest[i:j]
+            i = j
+        pairs_out.append((key, val))
+    return pairs_out
+
+def check_dockerfile(view):
+    """Validate Dockerfile ENV/ARG instructions and return safe empty-assignment LABEL offsets."""
+    allowed = set()
+    lines = view.splitlines(keepends=True)
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+    i = 0
+    while i < len(lines):
+        raw = lines[i].rstrip('\r\n')
+        stripped = raw.lstrip(' \t')
+        if not stripped or stripped.startswith('#'):
+            i += 1
+            continue
+        start_line = i + 1
+        start_off = offsets[i]
+        # Join backslash continuations into one logical instruction.
+        parts = [raw]
+        end_i = i
+        while parts[-1].rstrip(' \t').endswith('\\') and end_i + 1 < len(lines):
+            parts[-1] = parts[-1].rstrip(' \t')[:-1]
+            end_i += 1
+            nxt = lines[end_i].rstrip('\r\n')
+            if nxt.lstrip(' \t').startswith('#'):
+                parts.append('')
+            else:
+                parts.append(nxt)
+        joined = ' '.join(p.strip() for p in parts if p.strip())
+        m = re.match(r'^(ENV|ARG)[ \t]+(.+)$', joined, re.I)
+        if m:
+            instr = m.group(1).upper()
+            rest = m.group(2).strip()
+            if instr == 'ENV':
+                first = rest.split(None, 1)[0]
+                if '=' in first:
+                    assigns = _split_docker_assigns(rest)
+                    if assigns is None:
+                        if any(is_sensitive_env_name(k) for k in re.findall(r'([A-Za-z_][A-Za-z0-9_]*)=', rest)):
+                            raise SensitiveData('DOCKERFILE_SECRET', 0, start_line)
+                    else:
+                        for k, v in assigns:
+                            if is_sensitive_env_name(k):
+                                if not is_safe_env_value(v):
+                                    raise SensitiveData('DOCKERFILE_SECRET', 0, start_line)
+                                if v == '' and end_i == i:
+                                    for lm in LABEL.finditer(view, start_off, start_off + len(lines[i])):
+                                        allowed.add(lm.start())
+                else:
+                    tokens = rest.split(None, 1)
+                    k = tokens[0]
+                    v = tokens[1] if len(tokens) > 1 else ''
+                    if is_sensitive_env_name(k) and not is_safe_env_value(v):
+                        raise SensitiveData('DOCKERFILE_SECRET', 0, start_line)
+            else:  # ARG
+                for tok in rest.split():
+                    if '=' in tok:
+                        k, _, v = tok.partition('=')
+                        if is_sensitive_env_name(k):
+                            if not is_safe_env_value(v):
+                                raise SensitiveData('DOCKERFILE_SECRET', 0, start_line)
+                            if v == '' and end_i == i:
+                                for lm in LABEL.finditer(view, start_off, start_off + len(lines[i])):
+                                    allowed.add(lm.start())
+        i = end_i + 1
+    return allowed
+
+COMPOSE_SECRET_META = frozenset((
+    'file', 'external', 'name', 'environment', 'driver', 'driver_opts', 'template_driver', 'labels',
+))
+COMPOSE_SECRET_ITEM_META = frozenset(('source', 'target', 'uid', 'gid', 'mode'))
+
+def _strip_yaml_comment(val):
+    if not val: return ''
+    if val[0] in ('"', "'"):
+        q = val[0]
+        j = 1
+        while j < len(val):
+            if val[j] == '\\' and q == '"' and j + 1 < len(val): j += 2; continue
+            if val[j] == q: return val[:j + 1]
+            j += 1
+        return val
+    return re.split(r'[ \t]+#', val, maxsplit=1)[0].strip()
+
+def check_compose(view):
+    """Validate Compose environment/build.args/secrets blocks and return verified safe LABEL offsets."""
+    allowed = set()
+    lines = view.splitlines(keepends=True)
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+
+    def next_nonempty(idx):
+        for j in range(idx + 1, len(lines)):
+            s = lines[j].rstrip('\r\n')
+            st = s.lstrip(' ')
+            if st and not st.startswith('#'):
+                return j, len(s) - len(st), st
+        return None, -1, ''
+
+    # Stack of active YAML contexts: (indent, kind)
+    # kind in ('environment', 'build', 'args', 'secrets', 'other')
+    stack = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        raw = lines[i].rstrip('\r\n')
+        stripped = raw.lstrip(' ')
+        if not stripped or stripped.startswith('#'):
+            i += 1
+            continue
+        indent = len(raw) - len(stripped)
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        ctx = stack[-1][1] if stack else None
+        lineno = i + 1
+
+        if ctx in ('environment', 'args'):
+            if stripped.startswith('- '):
+                item = _strip_yaml_comment(stripped[2:].strip())
+                unq = item[1:-1] if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'") else item
+                if '=' in unq:
+                    k, _, v = unq.partition('=')
+                    k = k.strip()
+                    if is_sensitive_env_name(k):
+                        if not is_safe_env_value(v):
+                            raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                        if v.strip() == '':
+                            for lm in LABEL.finditer(view, offsets[i], offsets[i] + len(lines[i])):
+                                allowed.add(lm.start())
+                i += 1
+                continue
+            km = re.match(r'^["\']?([A-Za-z_][A-Za-z0-9_.-]*)["\']?[ \t]*:(.*)$', stripped)
+            if km:
+                k, rest = km.group(1), _strip_yaml_comment(km.group(2).strip())
+                if is_sensitive_env_name(k):
+                    if rest in ('|', '>', '|-', '>-', '|+', '>+'):
+                        raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                    if rest == '':
+                        _, nxt_ind, _ = next_nonempty(i)
+                        if nxt_ind > indent:
+                            raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                        for lm in LABEL.finditer(view, offsets[i], offsets[i] + len(lines[i])):
+                            allowed.add(lm.start())
+                    elif not is_safe_env_value(rest):
+                        raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                i += 1
+                continue
+
+        # Check key headers: environment:, build:, args:, secrets:
+        hm = re.match(r'^(?:- [ \t]*)?([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$', stripped)
+        if hm:
+            key_name = hm.group(1)
+            val_part = _strip_yaml_comment(hm.group(2).strip())
+            if key_name == 'environment':
+                if val_part:
+                    # Inline flow dict/list: inspect every sensitive assignment inside.
+                    for fm in re.finditer(r'["\']?([A-Za-z_][A-Za-z0-9_-]*)["\']?[ \t]*[:=][ \t]*([^,}\]]+)', val_part):
+                        if is_sensitive_env_name(fm.group(1)) and not is_safe_env_value(fm.group(2)):
+                            raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                else:
+                    stack.append((indent, 'environment'))
+            elif key_name == 'build':
+                if not val_part:
+                    stack.append((indent, 'build'))
+            elif key_name == 'args' and ctx == 'build':
+                if val_part:
+                    for fm in re.finditer(r'["\']?([A-Za-z_][A-Za-z0-9_-]*)["\']?[ \t]*[:=][ \t]*([^,}\]]+)', val_part):
+                        if is_sensitive_env_name(fm.group(1)) and not is_safe_env_value(fm.group(2)):
+                            raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                else:
+                    stack.append((indent, 'args'))
+            elif key_name == 'secrets':
+                if val_part:
+                    raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                # Inspect the entire secrets: block; only allow verified reference-only entries.
+                sec_allowed = [lm.start() for lm in LABEL.finditer(view, offsets[i], offsets[i] + len(lines[i]))]
+                j = i + 1
+                valid_block = False
+                cur_item_indent = None
+                while j < n:
+                    r2 = lines[j].rstrip('\r\n')
+                    s2 = r2.lstrip(' ')
+                    if not s2 or s2.startswith('#'):
+                        j += 1
+                        continue
+                    ind2 = len(r2) - len(s2)
+                    if ind2 <= indent:
+                        break
+                    valid_block = True
+                    if s2.startswith('- '):
+                        item_body = _strip_yaml_comment(s2[2:].strip())
+                        if re.fullmatch(r'[A-Za-z0-9_.-]+', item_body):
+                            cur_item_indent = None
+                        else:
+                            im = re.match(r'^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$', item_body)
+                            if not im or im.group(1) not in COMPOSE_SECRET_ITEM_META:
+                                raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                            iv = _strip_yaml_comment(im.group(2).strip())
+                            if not iv or iv in ('|', '>', '|-', '>-') or not re.fullmatch(r'["\']?[A-Za-z0-9_./-]+["\']?', iv):
+                                raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                            cur_item_indent = ind2 + 2
+                    elif cur_item_indent is not None and ind2 >= cur_item_indent:
+                        im = re.match(r'^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(.*)$', s2)
+                        if not im or im.group(1) not in COMPOSE_SECRET_ITEM_META:
+                            raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                        iv = _strip_yaml_comment(im.group(2).strip())
+                        if not iv or iv in ('|', '>', '|-', '>-') or not re.fullmatch(r'["\']?[A-Za-z0-9_./-]+["\']?', iv):
+                            raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                    else:
+                        cur_item_indent = None
+                        # Top-level secrets: <name>: followed by metadata subkeys (file/external/environment/name/...)
+                        mm = re.match(r'^([A-Za-z0-9_.-]+)[ \t]*:(.*)$', s2)
+                        if not mm:
+                            raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                        mk, mv = mm.group(1), _strip_yaml_comment(mm.group(2).strip())
+                        if mv == '':
+                            # Secret declaration header, e.g. db_password: -> verify children exist and are safe metadata.
+                            _, sub_ind, _ = next_nonempty(j)
+                            if sub_ind <= ind2:
+                                raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                            for lm in LABEL.finditer(view, offsets[j], offsets[j] + len(lines[j])):
+                                sec_allowed.append(lm.start())
+                        else:
+                            if mk not in COMPOSE_SECRET_META or mv in ('|', '>', '|-', '>-'):
+                                raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                            if not re.fullmatch(r'["\']?[A-Za-z0-9_./-]+["\']?', mv):
+                                raise SensitiveData('COMPOSE_SECRET', 0, j + 1)
+                    j += 1
+                if not valid_block:
+                    raise SensitiveData('COMPOSE_SECRET', 0, lineno)
+                allowed.update(sec_allowed)
+                i = j
+                continue
+            else:
+                if not val_part:
+                    stack.append((indent, 'other'))
+        i += 1
+    return allowed
+
+LOCKFILE_SEMVER = re.compile(
+    r'^(?:\*|latest|next|canary|beta|alpha|workspace:[*^~]?|'
+    r'(?:npm:(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@)?'
+    r'(?:[~^><=v0-9.*xX|+ -]*\d[~^><=v0-9.*xX|+ -]*)'
+    r'(?:-(?:alpha|beta|rc|canary|next|dev|pre|nightly|experimental|insiders|exp|snapshot|preview|patch|fix)'
+    r'(?:\.[0-9]{1,8}|[0-9]{0,4})?)?|'
+    r'file:(?!.*\.\.)[A-Za-z0-9_./-]+)$'
+)
+LOCKFILE_DEP_FIELDS = ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'requires')
+LOCKFILE_PKG_LINE = re.compile(r'^[ \t]*"(?P<k>(?:node_modules/|packages/|apps/|libs/)?[a-z0-9@._/-]+)"[ \t]*:[ \t]*\{[ \t]*$')
+LOCKFILE_DEP_LINE = re.compile(r'^[ \t]*"(?P<k>(?:@[a-z0-9._-]+/)?[a-z0-9._-]+)"[ \t]*:[ \t]*"(?P<v>[^"\\\r\n]+)"[ \t]*,?[ \t]*$')
+
+def check_lockfile(view):
+    """Validate package-lock.json and return safe package-name LABEL offsets."""
+    if LOCKFILE_QUERY_AUTH.search(view):
+        raise SensitiveData('LOCKFILE_SECRET', 0)
+    try:
+        obj = json.loads(view, object_pairs_hook=pairs)
+    except (ValueError, Fail, RecursionError):
+        return set()
+    if not isinstance(obj, dict) or not isinstance(obj.get('lockfileVersion'), int) or obj['lockfileVersion'] not in (1, 2, 3):
+        return set()
+    pkg_keys = set()
+    dep_pairs = set()
+    bin_pairs = set()
+    def collect(node):
+        if not isinstance(node, dict): return
+        pkgs = node.get('packages')
+        if isinstance(pkgs, dict):
+            for k, v in pkgs.items():
+                if isinstance(v, dict):
+                    pkg_keys.add(k)
+                    collect_entry(v)
+        deps = node.get('dependencies')
+        if isinstance(deps, dict):
+            for k, v in deps.items():
+                if isinstance(v, dict):
+                    pkg_keys.add(k)
+                    collect_entry(v)
+                elif isinstance(v, str):
+                    dep_pairs.add((k, v))
+        collect_entry(node)
+    def collect_entry(entry):
+        for field in LOCKFILE_DEP_FIELDS:
+            d = entry.get(field)
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    if isinstance(v, str):
+                        dep_pairs.add((k, v))
+                    elif isinstance(v, dict):
+                        pkg_keys.add(k)
+                        collect_entry(v)
+        b = entry.get('bin')
+        if isinstance(b, dict):
+            for k, v in b.items():
+                if isinstance(v, str) and '..' not in v:
+                    bin_pairs.add((k, v))
+    collect(obj)
+    allowed = set()
+    for m in LABEL.finditer(view):
+        ls = view.rfind('\n', 0, m.start()) + 1
+        le = view.find('\n', m.start())
+        if le < 0: le = len(view)
+        line = view[ls:le].rstrip('\r')
+        pm = LOCKFILE_PKG_LINE.match(line)
+        if pm and pm.group('k') in pkg_keys and ls + pm.start('k') <= m.start() < ls + pm.end('k'):
+            allowed.add(m.start())
+            continue
+        dm = LOCKFILE_DEP_LINE.match(line)
+        if dm and ls + dm.start('k') <= m.start() < ls + dm.end('k'):
+            k, v = dm.group('k'), dm.group('v')
+            if (k, v) in dep_pairs and len(v) <= 48 and LOCKFILE_SEMVER.fullmatch(v):
+                allowed.add(m.start())
+            elif (k, v) in bin_pairs and re.fullmatch(r'[A-Za-z0-9_./-]+', v):
+                allowed.add(m.start())
+    return allowed
+
 def label_denial(view,offset,layer):
     # A line number is only meaningful in the text as the caller sees it.
     return SensitiveData('LABEL',layer,view.count('\n',0,offset)+1 if layer==0 else None)
@@ -644,7 +1099,17 @@ def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=T
         if TOKEN.search(view): raise SensitiveData('TOKEN',layer)
         if key and split_key(key).search(view): raise SensitiveData('SESSION_KEY',layer)
         if TOKEN_PREFIX.search(view) and SPLIT_TOKEN.search(JOIN.sub('',view)): raise SensitiveData('SPLIT',layer)
+        for dm in DOCKER_ENV_LINE.finditer(view):
+            if is_sensitive_env_name(dm.group('var')) and not is_safe_env_value(dm.group('val')):
+                raise SensitiveData('DOCKERFILE_SECRET',layer,view.count('\n',0,dm.start())+1 if layer==0 else None)
+        for rm in REGISTRY_AUTH.finditer(view):
+            if rm.end()<len(view) and not SAFE_VALUE.match(view,rm.end()):
+                raise SensitiveData('LOCKFILE_SECRET',layer,view.count('\n',0,rm.start())+1 if layer==0 else None)
         examples=rust_keys=accepted=None
+        if layer==0 and path:
+            if is_dockerfile(path): accepted=check_dockerfile(view)
+            elif is_compose(path): accepted=check_compose(view)
+            elif is_package_lock(path): accepted=check_lockfile(view)
         for match in LABEL.finditer(masked) if labels else ():
             if RUST_NON_VALUE.match(masked,match.start()) or KEY_REFERENCE.match(masked,match.start()): continue
             if masked.startswith('key:',match.start()):
@@ -655,6 +1120,7 @@ def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=T
             if match.start() and QUOTED_LABEL.match(masked,match.start()-1): continue
             start=match.end()
             if start>=len(masked): continue
+            if accepted is not None and layer==0 and match.start() in accepted: continue
             if code and layer==0 and not SAFE_VALUE.match(masked,start):
                 if accepted is None: accepted=code(view)
                 if match.start() in accepted: continue
@@ -699,17 +1165,17 @@ def screen(value,key,cleared):
     check_values(without_cleared(value,cleared),key)
 
 def check_path(path, allow_root=False, file=False):
-    if not isinstance(path,str) or not path or len(path.encode('utf-8','surrogatepass'))>512: raise Fail('DENIED')
+    if not isinstance(path,str) or not path or len(path.encode('utf-8','surrogatepass'))>512: raise denied('PATH_POLICY','PATH_SYNTAX')
     if path=='.' and allow_root: return path
-    if path=='.' or path.startswith(('/','-',':','~')) or '\\' in path or re.match(r'^[a-zA-Z]:',path) or any(c in path for c in '*?[]\x00') or any(ord(c)<32 or ord(c)==127 or 0xd800<=ord(c)<=0xdfff for c in path): raise Fail('DENIED')
+    if path=='.' or path.startswith(('/','-',':','~')) or '\\' in path or re.match(r'^[a-zA-Z]:',path) or any(c in path for c in '*?[]\x00') or any(ord(c)<32 or ord(c)==127 or 0xd800<=ord(c)<=0xdfff for c in path): raise denied('PATH_POLICY','PATH_SYNTAX')
     for part in path.split('/'):
-        if not part or part in ('.','..'): raise Fail('DENIED')
+        if not part or part in ('.','..'): raise denied('PATH_POLICY','PATH_SYNTAX')
         safe_name(part)
     # Only HTML templates, never arbitrary Jinja inputs such as deployment configs.
     if file and not (os.path.splitext(path)[1].lower() in ALLOWED
                      or path.lower().endswith('.html.j2')
                      or os.path.basename(path) in ('Dockerfile','Makefile','LICENSE')):
-        raise Fail('DENIED')
+        raise denied('UNSUPPORTED_TYPE','EXTENSION')
     return path
 
 def strict_absolute(path):
@@ -770,14 +1236,22 @@ def open_under_root(root, path, directory=False):
                 flags|=os.O_DIRECTORY if not last or directory else os.O_NONBLOCK
                 if last and not directory:
                     before=os.stat(part,dir_fd=fd,follow_symlinks=False)
-                    if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1: raise Fail('DENIED')
+                    if stat.S_ISLNK(before.st_mode): raise denied('FILE_POLICY','SYMLINK')
+                    if not stat.S_ISREG(before.st_mode): raise denied('FILE_POLICY','NOT_REGULAR')
+                    if before.st_nlink!=1: raise denied('FILE_POLICY','HARDLINK')
                 nxt=os.open(part,flags,dir_fd=fd); os.close(fd); fd=nxt
                 if not last or directory:
                     try: os.stat('.git', dir_fd=fd, follow_symlinks=False)
                     except FileNotFoundError: pass
-                    else: raise Fail('DENIED')
+                    else: raise denied('FILE_POLICY','NESTED_GIT')
         s=os.fstat(fd); r=os.fstat(root)
-        if s.st_dev!=r.st_dev or (directory and not stat.S_ISDIR(s.st_mode)) or (not directory and (not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_size>524288)): raise Fail('DENIED')
+        if s.st_dev!=r.st_dev: raise denied('FILE_POLICY','MOUNT_DEV')
+        if directory:
+            if not stat.S_ISDIR(s.st_mode): raise denied('FILE_POLICY','NOT_DIR')
+        else:
+            if not stat.S_ISREG(s.st_mode): raise denied('FILE_POLICY','NOT_REGULAR')
+            if s.st_nlink!=1: raise denied('FILE_POLICY','HARDLINK')
+            if s.st_size>524288: raise denied('FILE_TOO_LARGE','SIZE',size=s.st_size)
         return fd
     except BaseException: os.close(fd); raise
 
@@ -785,29 +1259,31 @@ def read_exact(fd,size):
     data=bytearray()
     while len(data)<size:
         part=os.read(fd,size-len(data))
-        if not part: raise Fail('DENIED')
+        if not part: raise denied('FILE_POLICY','SHORT_READ')
         data.extend(part)
     return bytes(data)
 
 def checked_source(data,check_source,path=None):
     try: return check_source(data.decode('utf-8'),path=path)
-    except UnicodeError: raise Fail('DENIED') from None
+    except UnicodeError: raise denied('UNSUPPORTED_CONTENT','UTF8') from None
     except Fail as e:
         if e.code!='SENSITIVE_DATA': raise
-        # The model still sees plain DENIED. The reason is for the local log only.
-        denied=Fail('DENIED')
-        denied.rule,denied.source_line=e.rule,e.line
-        raise denied from None
+        # Only a closed public reason reaches the model; rule and line stay in the local log.
+        reason='UNSUPPORTED_CONTENT' if e.rule=='NUL' else 'CONTENT_POLICY'
+        raise denied(reason,e.rule,e.line) from None
 
 def read_text(root,path,check_source=check_text,scan=None):
     fd=open_under_root(root,path)
     try:
         before=os.fstat(fd)
-        if before.st_size>524288: raise Fail('DENIED')
+        if before.st_size>524288: raise denied('FILE_TOO_LARGE','SIZE',size=before.st_size)
         if scan: scan.file(before.st_size)
         data=read_exact(fd,before.st_size)
         after=os.fstat(fd)
-        if before.st_nlink!=1 or after.st_nlink!=1 or len(data)>524288 or before.st_size!=after.st_size or before.st_mtime_ns!=after.st_mtime_ns or b'\0' in data: raise Fail('DENIED')
+        if before.st_nlink!=1 or after.st_nlink!=1: raise denied('FILE_POLICY','HARDLINK')
+        if len(data)>524288: raise denied('FILE_TOO_LARGE','SIZE',size=len(data))
+        if before.st_size!=after.st_size or before.st_mtime_ns!=after.st_mtime_ns: raise denied('FILE_POLICY','FILE_CHANGED')
+        if b'\0' in data: raise denied('UNSUPPORTED_CONTENT','NUL')
         return checked_source(data,check_source,path)
     finally: os.close(fd)
 
@@ -1165,16 +1641,18 @@ def blob(root,oid,check_source=check_text,path=None):
     size=git_read(root,['cat-file','-s',oid],64)
     try: n=int(size)
     except ValueError: raise Fail('GIT_UNAVAILABLE') from None
-    if not 0<=n<=524288: raise Fail('DENIED')
+    if n<0: raise denied('FILE_POLICY','GIT_BLOB')
+    if n>524288: raise denied('FILE_TOO_LARGE','SIZE',size=n)
     data=git_read(root,['cat-file','blob',oid],524288)
     if len(data)!=n: raise Fail('GIT_UNAVAILABLE')
+    if b'\0' in data: raise denied('UNSUPPORTED_CONTENT','NUL')
     return checked_source(data,check_source,path)
 
 
 def probe_disk(root,path):
     try: fd=open_under_root(root,path)
     except FileNotFoundError: return None
-    except OSError: raise Fail('DENIED') from None
+    except OSError as e: raise denied('FILE_POLICY','SYMLINK' if e.errno==errno.ELOOP else 'IO') from None
     try: return os.fstat(fd)
     finally: os.close(fd)
 
@@ -1189,7 +1667,7 @@ def git_status(root,args,check_source=check_text):
         if p.count('/')>20: raise Fail('SCAN_LIMIT')
         with scan.skip_unsafe():
             check_path(p,file=True)
-            if head.get(p,()) is None or index.get(p,()) is None: raise Fail('DENIED')
+            if head.get(p,()) is None or index.get(p,()) is None: raise denied('FILE_POLICY','GIT_MODE')
             meta=probe_disk(root,p)
             x=' ' if head.get(p)==index.get(p) else ('A' if p not in head else 'D' if p not in index else 'M')
             y=' '
@@ -1597,9 +2075,12 @@ def check_budget(sent,size):
     if size>POST_LIMIT or sent+size>SESSION_BYTES:
         raise Fail('CONTEXT_LIMIT',4)
 
-def error_result(code,line=None):
+def error_result(code,line=None,reason=None):
     error={'code':code}
     if line is not None: error['line']=line
+    if code=='DENIED':
+        error['reason']=reason if reason in DENIED_REASONS else 'FILE_POLICY'
+        error['retryable']=False
     return dict(ok=False,error=error,truncated=False,next=None)
 
 def append_result(body,cid,result,remaining):
@@ -1768,7 +2249,7 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                 event('context_error',index=number)  # The position only, never the name.
                 raise Fail('SPEC_INVALID',2) from None
             gathered.append(item)
-            if is_source(path): cleared.update(line['text'] for line in lines)
+            if is_cleared_path(path): cleared.update(line['text'] for line in lines)
             evidence=True
         if gathered: intro.append(dict(role='user',content='BẰNG CHỨNG:\n'+'\n'.join(gathered)))
         # Without tools nothing can supply missing evidence, so every final would fail.
@@ -1861,7 +2342,7 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                         name=c['function']['name']
                         stats['calls']+=1
                         fields={}
-                        rule=source_line=None
+                        rule=source_line=denied_size=None
                         stage='validation'
                         try:
                             a=validate_object(name,parsed[i])
@@ -1878,25 +2359,32 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                                 result=dispatch(root,name,a,check_source)
                                 require_time(tool_end,code)
                         except FileNotFoundError: result=error_result('NOT_FOUND')
-                        except OSError: result,rule=error_result('DENIED'),'IO'
+                        except OSError as e:
+                            rule='SYMLINK' if e.errno==errno.ELOOP else 'IO'
+                            result=error_result('DENIED',reason='FILE_POLICY')
                         except Fail as e:
                             if e.exit_code==4 or e.code=='SENSITIVE_DATA': raise
                             rule,source_line=getattr(e,'rule',None),getattr(e,'source_line',None)
-                            result=error_result(e.code,getattr(e,'line',None))
+                            denied_size=getattr(e,'size',None)
+                            result=error_result(e.code,getattr(e,'line',None),getattr(e,'reason',None))
                         require_time(end)
                         if name in ('read','grep','git_diff') and result.get('ok'):
                             # These tools only return lines of files that passed check_source whole.
-                            cleared.update(x['text'] for x in result['data'] if is_source(x.get('path',a.get('path'))))
+                            cleared.update(x['text'] for x in result['data'] if is_cleared_path(x.get('path',a.get('path'))))
                         screen(result,key,cleared)
                         result=append_result(body,c['id'],result,len(calls)-i-1)
                         data=result.get('data',[])
-                        error=result.get('error',{}).get('code')
+                        error_obj=result.get('error',{})
+                        error=error_obj.get('code')
                         if error=='DENIED':
                             target=parsed[i].get('path') if isinstance(parsed[i],dict) else None
                             denied.add(target if isinstance(target,str) else name)
                         event('tool',index=i,tool=name if name in TOOL_RULES else 'unknown',
                               denied_at=stage if error=='DENIED' else None,denials=len(denied),
+                              denied_reason=error_obj.get('reason') if error=='DENIED' else None,
                               denied_rule=rule,denied_line=source_line,
+                              size_bucket=size_bucket(denied_size),
+                              context_remaining=max(0,min(POST_LIMIT-len(enc(body)),SESSION_BYTES-stats['bytes'])),
                               args=fields,args_bytes=len(c['function']['arguments'].encode()),
                               result_bytes=len(enc(result)),records=len(data),truncated=result['truncated'],
                               partial=result.get('partial',False),error=error,duration_ms=int((time.monotonic()-t)*1000))

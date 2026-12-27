@@ -103,7 +103,7 @@ class NeonSessions(unittest.TestCase):
         self.assertIn(path, [item['path'] for item in files['data']])
         self.assertEqual(hits['data'][0]['path'], path)
         self.assertEqual(read['data'][0]['text'], 'hình ảnh {{ value }}')
-        self.assertEqual(denied['error'], {'code': 'DENIED'})
+        self.assertEqual(denied['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
         self.assertNotIn(b'sentinel-in-template', self.posts[-1])
         for name in ('other.j2', 'config.html.j2', '.env.html.j2', 'key.html.j2', 'a.pem.html.j2'):
             with self.assertRaisesRegex(h.Fail, 'DENIED'):
@@ -115,9 +115,63 @@ class NeonSessions(unittest.TestCase):
         denied = batch(tool('d', path='src/x.py'), tool('e', path='src/y.py'))
         self.replay([self.first, denied, GOOD])          # PLAN-neon-high, high2
         self.assertEqual([e['error'] for e in self.tools[-2:]], ['DENIED']*2)
+        self.assertEqual({e['denied_reason'] for e in self.tools[-2:]}, {'CONTENT_POLICY'})
         self.assertEqual({e['denied_rule'] for e in self.tools[-2:]}, {'LABEL'})
         self.assertEqual({e['denied_line'] for e in self.tools[-2:]}, {1})
         self.assertNotIn('sentinel-value', str(self.events))
+
+    def test_denied_public_reasons_and_local_diagnostics(self):
+        (self.tree / 'src/bad.foo').write_text('hello\n')
+        (self.tree / 'src/big.txt').write_text('x' * 524289)
+        (self.tree / 'src/leak.txt').write_text('password = "sentinel-leak"\n')
+        (self.tree / 'src/nul.txt').write_bytes(b'abc\x00def')
+        (self.tree / 'src/badutf8.txt').write_bytes(b'\xff\xfe')
+        (self.tree / 'src/link.txt').symlink_to(self.tree / 'src/0.py')
+        calls_1 = batch(
+            tool('t1', path='src/bad.foo'),
+            tool('t2', path='src/big.txt'),
+            tool('t3', path='.env'),
+            tool('t4', path='src/leak.txt'),
+        )
+        calls_2 = batch(
+            tool('t5', path='src/link.txt'),
+            tool('t6', path='src/nul.txt'),
+        )
+        # Keep total distinct denied files < DENIED_FILES (6) across two sessions.
+        self.replay([self.first, calls_1, GOOD])
+        msgs_1 = {m['tool_call_id']: json.loads(m['content'])
+                  for m in json.loads(self.posts[-1])['messages'] if m['role'] == 'tool'}
+        self.assertEqual(msgs_1['t1']['error'], {'code': 'DENIED', 'reason': 'UNSUPPORTED_TYPE', 'retryable': False})
+        self.assertEqual(msgs_1['t2']['error'], {'code': 'DENIED', 'reason': 'FILE_TOO_LARGE', 'retryable': False})
+        self.assertEqual(msgs_1['t3']['error'], {'code': 'DENIED', 'reason': 'PATH_POLICY', 'retryable': False})
+        self.assertEqual(msgs_1['t4']['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+        for payload in msgs_1.values():
+            err = payload.get('error') or {}
+            self.assertNotIn('rule', err)
+            self.assertNotIn('line', err)
+        self.assertNotIn(b'sentinel-leak', b''.join(self.posts))
+        self.assertNotIn('sentinel-leak', str(self.events))
+        self.assertNotIn(b'LABEL', b''.join(self.posts))
+        self.assertEqual([(e['denied_reason'], e['denied_rule']) for e in self.tools[-4:]], [
+            ('UNSUPPORTED_TYPE', 'EXTENSION'),
+            ('FILE_TOO_LARGE', 'SIZE'),
+            ('PATH_POLICY', 'ENV_POLICY'),
+            ('CONTENT_POLICY', 'LABEL'),
+        ])
+        self.assertEqual(self.tools[-3]['size_bucket'], '512KiB-1MiB')
+        self.assertIsInstance(self.tools[-1]['context_remaining'], int)
+
+        self.replay([self.first, calls_2, batch(tool('t7', path='src/badutf8.txt')), GOOD])
+        msgs_2 = {m['tool_call_id']: json.loads(m['content'])
+                  for m in json.loads(self.posts[-1])['messages'] if m['role'] == 'tool'}
+        self.assertEqual(msgs_2['t5']['error'], {'code': 'DENIED', 'reason': 'FILE_POLICY', 'retryable': False})
+        self.assertEqual(msgs_2['t6']['error'], {'code': 'DENIED', 'reason': 'UNSUPPORTED_CONTENT', 'retryable': False})
+        self.assertEqual(msgs_2['t7']['error'], {'code': 'DENIED', 'reason': 'UNSUPPORTED_CONTENT', 'retryable': False})
+        self.assertEqual([(e['denied_reason'], e['denied_rule']) for e in self.tools[-3:]], [
+            ('FILE_POLICY', 'SYMLINK'),
+            ('UNSUPPORTED_CONTENT', 'NUL'),
+            ('UNSUPPORTED_CONTENT', 'UTF8'),
+        ])
 
     def test_same_denied_file_counts_once(self):
         (self.tree/'src/x.py').write_text('password = "sentinel-value"\n')

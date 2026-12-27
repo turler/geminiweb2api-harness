@@ -158,3 +158,129 @@ class NeonReview(Offline):
                 self.assertEqual((caught.exception.code, caught.exception.exit_code), (code, rc))
                 conn.request.assert_not_called()
                 conn.close.assert_called_once()
+
+    def test_hardened_secret_gate_pass_pwd_dockerfile_compose_lockfile(self):
+        bait = self.bait()
+        # 1. DB_PASS / *_PASS / *_PWD / *_KEY / SECRET_KEY in generic files
+        for sample in (
+            f'DB_PASS={bait}',
+            f'MYSQL_PWD={bait}',
+            f'REDIS_PASS: {bait}',
+            f'smtp_pwd = "{bait}"',
+            f'dbPass: "{bait}"',
+            f'dbpass={bait}',
+            f'SECRET_KEY={bait}',
+            f'JWT_KEY={bait}',
+            f'APP_KEY={bait}',
+        ):
+            with self.subTest(sample=sample):
+                (self.tree / 'vars.sh').write_text('PORT=3000\n' + sample + '\n')
+                res = self.query('read', path='vars.sh', start=1, limit=1)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+        # 2. Dockerfile ENV / ARG: clean readable, bait blocked
+        clean_df = (
+            'FROM node:20-alpine\n'
+            'ARG NODE_ENV=production\n'
+            'ARG DB_PASS\n'
+            'ARG API_TOKEN=\n'
+            'ENV PORT 3000\n'
+            'ENV API_TOKEN=""\n'
+            'ENV SECRET_KEY=${SECRET_KEY}\n'
+            'RUN npm ci\n'
+        )
+        (self.tree / 'Dockerfile').write_text(clean_df)
+        res = self.query('read', path='Dockerfile')
+        self.assertTrue(res['ok'], res)
+        self.assertEqual([r['text'] for r in res['data']], clean_df.splitlines())
+
+        for bad_df in (
+            f'FROM node:20\nENV APP_TOKEN {bait}\n',
+            f'FROM node:20\nENV DB_PASS "{bait}"\n',
+            f'FROM node:20\nENV FOO=bar DB_PASS={bait}\n',
+            f'FROM node:20\nENV \\\n  APP_TOKEN \\\n  {bait}\n',
+            f'FROM node:20\nARG DB_PASS={bait}\n',
+            f'FROM node:20\nARG API_TOKEN=${{API_TOKEN:-{bait}}}\n',
+            f'FROM node:20\nenv app_token {bait}\n',
+        ):
+            with self.subTest(bad_df=bad_df):
+                (self.tree / 'Dockerfile').write_text(bad_df)
+                res = self.query('read', path='Dockerfile', start=1, limit=1)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+        # 3. Compose environment / build.args / secrets: clean readable, bait blocked
+        clean_compose = (
+            'services:\n'
+            '  web:\n'
+            '    build:\n'
+            '      context: .\n'
+            '      args:\n'
+            '        NODE_ENV: production\n'
+            '        API_TOKEN: ${API_TOKEN}\n'
+            '    environment:\n'
+            '      - NODE_ENV=production\n'
+            '      - API_TOKEN=${API_TOKEN}\n'
+            '      - DB_PASS=\n'
+            '      - REDIS_PWD\n'
+            '    secrets:\n'
+            '      - db_password\n'
+            'secrets:\n'
+            '  db_password:\n'
+            '    external: true\n'
+        )
+        (self.tree / 'compose.yaml').write_text(clean_compose)
+        res = self.query('read', path='compose.yaml')
+        self.assertTrue(res['ok'], res)
+        self.assertEqual([r['text'] for r in res['data']], clean_compose.splitlines())
+
+        for bad_compose in (
+            f'services:\n  web:\n    environment:\n      DB_PASS: {bait}\n',
+            f'services:\n  web:\n    environment:\n      - DB_PASS={bait}\n',
+            f'services:\n  web:\n    environment:\n      API_TOKEN: ${{API_TOKEN:-{bait}}}\n',
+            f'services:\n  web:\n    environment:\n      PRIVATE_KEY: |\n        {bait}\n',
+            f'services:\n  web:\n    build:\n      args:\n        DB_PASS: {bait}\n',
+            f'services:\n  web:\n    build:\n      args:\n        - REDIS_PWD={bait}\n',
+            f'services:\n  web:\n    environment: {{ DB_PASS: "{bait}" }}\n',
+            f'secrets:\n  db_password:\n    value: {bait}\n',
+        ):
+            with self.subTest(bad_compose=bad_compose):
+                (self.tree / 'compose.yaml').write_text(bad_compose)
+                res = self.query('read', path='compose.yaml', start=1, limit=1)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})
+
+        # 4. Lockfile URL credentials & registry auth fields
+        clean_lock = (
+            '{\n'
+            '  "name": "web",\n'
+            '  "lockfileVersion": 3,\n'
+            '  "packages": {\n'
+            '    "": {\n'
+            '      "dependencies": {\n'
+            '        "cookie": "^0.6.0",\n'
+            '        "js-tokens": "^4.0.0"\n'
+            '      }\n'
+            '    },\n'
+            '    "node_modules/cookie": {\n'
+            '      "version": "0.6.0",\n'
+            '      "resolved": "https://registry.npmjs.org/cookie/-/cookie-0.6.0.tgz",\n'
+            '      "integrity": "sha512-abcdef"\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+        )
+        (self.tree / 'package-lock.json').write_text(clean_lock)
+        res = self.query('read', path='package-lock.json')
+        self.assertTrue(res['ok'], res)
+
+        for bad_lock in (
+            clean_lock.replace('https://registry.npmjs.org', f'https://user:{bait}@registry.npmjs.org'),
+            clean_lock.replace('https://registry.npmjs.org', f'https://{bait}@registry.npmjs.org'),
+            clean_lock.replace('cookie-0.6.0.tgz', f'cookie-0.6.0.tgz?token={bait}'),
+            clean_lock.replace('"integrity": "sha512-abcdef"', f'"_authToken": "{bait}"'),
+            clean_lock.replace('"cookie": "^0.6.0"', f'"cookie": "{bait}"'),
+            clean_lock.replace('"integrity": "sha512-abcdef"', f'"integrity": "npm_{bait[:24]}"'),
+        ):
+            with self.subTest(bad_lock=bad_lock[:120]):
+                (self.tree / 'package-lock.json').write_text(bad_lock)
+                res = self.query('read', path='package-lock.json', start=1, limit=2)
+                self.assertEqual(res['error'], {'code': 'DENIED', 'reason': 'CONTENT_POLICY', 'retryable': False})

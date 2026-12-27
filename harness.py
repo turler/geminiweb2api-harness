@@ -1661,8 +1661,12 @@ DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
 
 GIT_REASONS=frozenset(('WORKTREE_LAYOUT','METADATA_POLICY','CONFIG_POLICY','GIT_READ'))
 
+def unsafe_git_writes(meta):
+    return bool(meta.st_mode & stat.S_IWOTH or
+                (meta.st_mode & stat.S_IWGRP and meta.st_gid!=os.getegid()))
+
 def check_git_meta(meta,dev):
-    if (meta.st_dev!=dev or meta.st_uid!=os.getuid() or meta.st_mode&0o022
+    if (meta.st_dev!=dev or meta.st_uid!=os.getuid() or unsafe_git_writes(meta)
         or not (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode) and meta.st_nlink==1)):
         raise Fail('GIT_UNAVAILABLE')
 
@@ -1705,7 +1709,7 @@ def linked_git_dirs(root,dev):
         raise Fail('GIT_UNAVAILABLE')
     check_mount_path(common,verified_mounts(),root=True)
     # Walk every external component without following links. Only a trusted
-    # sticky ancestor (e.g. /tmp) may be writable by other users.
+    # root-owned sticky ancestor (e.g. /tmp) may be writable by other users.
     fd=os.open('/',DIR_FLAGS)
     try:
         for part in os.path.dirname(common).strip('/').split('/'):
@@ -1714,7 +1718,8 @@ def linked_git_dirs(root,dev):
             os.close(fd)
             fd=nxt
             meta=os.fstat(fd)
-            if meta.st_uid not in (0,os.getuid()) or meta.st_mode&0o022 and not meta.st_mode&stat.S_ISVTX:
+            sticky_system_dir=meta.st_uid==0 and meta.st_mode & stat.S_ISVTX
+            if meta.st_uid not in (0,os.getuid()) or (unsafe_git_writes(meta) and not sticky_system_dir):
                 raise Fail('GIT_UNAVAILABLE')
         with git_directory(fd,'.git',dev) as shared, \
              git_directory(shared,'worktrees',dev) as registry, \

@@ -1,4 +1,5 @@
 """Git gate integration tests with disposable, registered worktrees."""
+from contextlib import contextmanager
 import os
 from unittest.mock import patch
 
@@ -132,15 +133,43 @@ class LinkedWorktree(Offline):
                 finally:
                     path.write_text(original)
 
-    def test_links_and_writable_metadata(self):
-        for path in (self.dotgit, self.admin / 'commondir', self.admin / 'gitdir',
-                     self.config, self.admin / 'index', self.admin / 'HEAD',
-                     self.common / 'worktrees', self.admin, self.common):
+    def metadata_paths(self):
+        return (self.dotgit, self.admin / 'commondir', self.admin / 'gitdir',
+                self.config, self.admin / 'index', self.admin / 'HEAD',
+                self.common / 'worktrees', self.admin, self.common)
+
+    @contextmanager
+    def writable(self, path, bits):
+        meta = path.stat()
+        path.chmod(meta.st_mode | bits)
+        try:
+            yield meta.st_gid
+        finally:
+            path.chmod(meta.st_mode)
+
+    def test_effective_group_writable_metadata(self):
+        for path in (*self.metadata_paths(), self.main):
+            with self.subTest(path=path), self.writable(path, 0o020) as gid:
+                self.assertEqual(gid, os.getegid())
+                self.assertTrue(self.query('git_log')['ok'])
+
+    def test_foreign_group_writable_metadata(self):
+        for path in (*self.metadata_paths(), self.main):
+            with self.subTest(path=path), self.writable(path, 0o020) as gid:
+                with patch.object(os, 'getegid', return_value=gid + 1):
+                    self.rejected()
+
+    def test_other_writable_metadata(self):
+        for path in (*self.metadata_paths(), self.main):
+            for bits in (0o002, 0o022):
+                with self.subTest(path=path, bits=bits), self.writable(path, bits):
+                    self.rejected()
+        with self.writable(self.main, 0o1002):
+            self.rejected('WORKTREE_LAYOUT')
+
+    def test_symlink_metadata(self):
+        for path in self.metadata_paths():
             with self.subTest(path=path):
-                mode = path.stat().st_mode
-                path.chmod(mode | 0o020)
-                self.rejected()
-                path.chmod(mode)
                 moved = path.rename(self.base / 'moved')
                 path.symlink_to(moved)
                 self.rejected()

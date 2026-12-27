@@ -284,3 +284,42 @@ class Protocol(Offline):
                     self.assertFalse(request['stream'])
                     self.assertEqual(request['tool_choice'],'auto')
                     self.assertNotIn(self.key.encode(),raw)
+
+    def test_adaptive_pagination_returns_partial_page_with_cursor(self):
+        # Reproduce articles.test.tsx near POST_LIMIT with Unicode and heavy JSON escaping.
+        (self.tree/'articles.test.tsx').write_text(
+            ''.join(f'test("bài viết \\"số {i:03d}\\" \\\\ kiểm thử", () => expect({i}).toBe({i}));\n'
+                    for i in range(1, 180))
+        )
+        # Fill conversation near POST_LIMIT (~112 KiB) using clean reads, then read articles.test.tsx.
+        fillers=[]
+        for i in range(7):
+            p=self.tree/f'fill{i}.txt'
+            p.write_text('f'*15300)
+            fillers.append(batch(tool(f'f{i}',path=p.name)))
+        self.observe(fillers+[batch(tool('art',path='articles.test.tsx',start=1,limit=180),
+                                    tool('small',path='a.txt'),
+                                    tool('lst','list'),
+                                    tool('grp','grep',path='a.txt',query='hello')),GOOD],'DONE',9)
+        results=self.results(*[f'f{i}' for i in range(7)],'art','small','lst','grp')
+        art,small,lst,grp=results[-4:]
+        self.assertTrue(art['ok'],art)
+        self.assertTrue(art['truncated'])
+        self.assertGreater(len(art['data']),0)
+        self.assertLess(len(art['data']),180)
+        self.assertEqual(art['next'],{'start':1+len(art['data'])})
+        self.assertEqual(art['data'][-1]['line'],len(art['data']))
+        self.assertTrue(small['ok'] and lst['ok'] and grp['ok'])
+
+        # Direct append_result test: respects SESSION_BYTES - sent as well as POST_LIMIT.
+        body={'messages':[{'role':'user','content':'x'*1000}]}
+        page=dict(ok=True,data=[dict(line=i,text='\\"Tiếng Việt\\" '*10) for i in range(10,30)],
+                  truncated=False,next=None)
+        with patch.object(h,'SESSION_BYTES',5000):
+            trimmed=h.append_result(body,'c1',page,0,sent=1500,cursor='start',base=10)
+        self.assertTrue(trimmed['ok'])
+        self.assertTrue(trimmed['truncated'])
+        self.assertGreater(len(trimmed['data']),0)
+        self.assertLess(len(trimmed['data']),20)
+        self.assertEqual(trimmed['next'],{'start':10+len(trimmed['data'])})
+        self.assertLessEqual(len(h.enc(body)),5000-1500-1024)

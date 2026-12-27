@@ -2064,20 +2064,26 @@ PACK_NOTE=('Tool không còn dùng được. Trả lời cuối ngay từ SPEC v
            'Số mục bằng chứng bị bỏ: {dropped}. Số file DENIED: {denied}. ')
 
 def pack_evidence(items,room,pinned=0):
-    """The first pinned items (spec context), then newest first. Original order in the prompt."""
+    """The first pinned items (spec context), then newest unique items. Original order in the prompt."""
     kept=[]
+    seen_items=set()
     for i in (*range(pinned),*range(len(items)-1,pinned-1,-1)):
-        size=len(enc(items[i]))+1
+        item=items[i]
+        if i>=pinned and item in seen_items: continue
+        size=len(enc(item))+1
         if size>room: continue
         room-=size
         kept.append(i)
+        seen_items.add(item)
     return [items[i] for i in sorted(kept)]
 
 def evidence_item(name,args,result): return enc(dict(tool=name,args=args,result=result)).decode()
 
 def check_budget(sent,size):
     if size>POST_LIMIT or sent+size>SESSION_BYTES:
-        raise Fail('CONTEXT_LIMIT',4)
+        err=Fail('CONTEXT_LIMIT',4)
+        err.session_limit=sent+size>SESSION_BYTES
+        raise err
 
 def error_result(code,line=None,reason=None):
     error={'code':code}
@@ -2087,15 +2093,41 @@ def error_result(code,line=None,reason=None):
         error['retryable']=False
     return dict(ok=False,error=error,truncated=False,next=None)
 
-def append_result(body,cid,result,remaining):
+def append_result(body,cid,result,remaining,*,sent=0,cursor=None,base=0):
     messages=body['messages']
     message=dict(role='tool',tool_call_id=cid,content=enc(result).decode())
     messages.append(message)
-    ceiling=POST_LIMIT-1024*(remaining+1)
-    if len(enc(body))>ceiling:
-        result=error_result('CONTEXT_LIMIT')
-        message['content']=enc(result).decode()
-        if len(enc(body))>ceiling: raise Fail('CONTEXT_LIMIT',4)
+    ceiling=min(POST_LIMIT,SESSION_BYTES-sent)-1024*(remaining+1)
+    if len(enc(body))<=ceiling: return result
+    # Adaptive pagination: if at least one record fits in the remaining POST/session budget,
+    # return that prefix with truncated=True and an exact cursor instead of CONTEXT_LIMIT.
+    records=result.get('data') if result.get('ok') else None
+    if isinstance(records,list) and len(records)>1:
+        if cursor is None:
+            nxt=result.get('next')
+            if isinstance(nxt,dict) and len(nxt)==1:
+                cursor=next(iter(nxt))
+                base=nxt[cursor]-len(records)
+            elif isinstance(records[0],dict) and 'line' in records[0] and 'path' not in records[0]:
+                cursor,base='start',records[0]['line']
+            else:
+                cursor,base='offset',0
+        lo,hi=0,len(records)-1
+        best=None
+        while lo<hi:
+            mid=(lo+hi+1)//2
+            trimmed=dict(result,data=records[:mid],truncated=True,next={cursor:base+mid})
+            message['content']=enc(trimmed).decode()
+            if len(enc(body))<=ceiling:
+                lo,best=mid,trimmed
+            else:
+                hi=mid-1
+        if lo>0:
+            message['content']=enc(best).decode()
+            return best
+    result=error_result('CONTEXT_LIMIT')
+    message['content']=enc(result).decode()
+    if len(enc(body))>ceiling: raise Fail('CONTEXT_LIMIT',4)
     return result
 
 def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publish=None,
@@ -2193,13 +2225,15 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
         """Rebuild the conversation without tools after a broken tool loop. Once per session."""
         nonlocal packed
         usable=e.code in FALLBACK or e.status==502
+        if getattr(e,'session_limit',False): usable=False
         if isinstance(e,ProtocolError) and e.detail in UNREPAIRABLE: usable=False
         if (not usable or packed or 'tools' not in body or need_evidence and not evidence
             or deadline-time.monotonic()<60): return False
         intro=[dict(role='system',content=no_tool_system(mode)),dict(role='user',content='SPEC:\n'+spec_text)]
         bare={k:v for k,v in body.items() if k not in ('tools','tool_choice')}
         bare['messages']=intro
-        kept=pack_evidence(gathered,POST_LIMIT-8192-len(enc(bare)),len(contract.get('context',())))
+        budget=min(POST_LIMIT,SESSION_BYTES-stats['bytes'])-8192-len(enc(bare))
+        kept=pack_evidence(gathered,budget,len(contract.get('context',())))
         if need_evidence and not kept: return False
         dropped=len(gathered)-len(kept)
         packed=e
@@ -2376,7 +2410,10 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
                             # These tools only return lines of files that passed check_source whole.
                             cleared.update(x['text'] for x in result['data'] if is_cleared_path(x.get('path',a.get('path'))))
                         screen(result,key,cleared)
-                        result=append_result(body,c['id'],result,len(calls)-i-1)
+                        cursor='start' if name=='read' else 'offset'
+                        base=a.get(cursor,1 if cursor=='start' else 0) if result.get('ok') else 0
+                        result=append_result(body,c['id'],result,len(calls)-i-1,
+                                             sent=stats['bytes'],cursor=cursor,base=base)
                         data=result.get('data',[])
                         error_obj=result.get('error',{})
                         error=error_obj.get('code')

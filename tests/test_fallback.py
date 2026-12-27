@@ -115,6 +115,23 @@ class Fallback(Offline):
     def test_newest_evidence_wins_when_space_runs_out(self):
         self.assertEqual(h.pack_evidence(['old', 'x' * 50, 'new'], 12), ['old', 'new'])
         self.assertEqual(h.pack_evidence(['old', 'new'], 6), ['new'])
+        self.assertEqual(h.pack_evidence(['pin', 'dup', 'dup', 'new'], 40, pinned=1), ['pin', 'dup', 'new'])
+
+    def test_adaptive_partial_page_is_preserved_for_fallback(self):
+        (self.tree/'articles.test.tsx').write_text(
+            ''.join(f'it("case {i:03d}", () => expect({i}).toBe({i}));\n' for i in range(1, 200))
+        )
+        fillers=[]
+        for i in range(7):
+            p=self.tree/f'pad{i}.txt'
+            p.write_text('p'*15300)
+            fillers.append(batch(tool(f'p{i}',path=p.name)))
+        self.observe([*fillers, batch(tool('art',path='articles.test.tsx',start=1,limit=200)),
+                      (502, b'x', None), GOOD], 'DONE', 10)
+        packed = self.bodies[-1]['messages'][-1]['content']
+        self.assertIn('articles.test.tsx', packed)
+        self.assertIn('case 001', packed)
+        self.assertEqual(self.events[-1]['fallback'], 'HTTP_ERROR')
 
     def test_context_survives_a_nearly_full_body(self):
         (self.tree/'ctx.txt').write_text('CTXMARK ' + 'c'*62000)

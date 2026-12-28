@@ -238,6 +238,10 @@ def is_sensitive_env_name(name):
         return True
     return False
 
+# ${VAR}, ${VAR:-} and ${VAR:?VAR is required}. Any other default or message is a literal.
+ENV_REF = (r'\$\{(?P<ref>[A-Za-z0-9_]++)'
+           r'(?::?-|:?\?(?:(?:(?P=ref) )?(?:is )?(?:required|missing|not set|must be set))?)?\}')
+ENV_REF_AT = re.compile(ENV_REF)
 PURE_ENV_REF = re.compile(r'^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)$')
 
 def is_safe_env_value(raw):
@@ -252,8 +256,8 @@ def is_safe_env_value(raw):
     if len(unq) >= 2 and unq[0] == unq[-1] and unq[0] in ('"', "'"):
         inner = unq[1:-1].strip()
         if not inner: return True
-        return unq[0] == '"' and bool(PURE_ENV_REF.fullmatch(inner))
-    return bool(PURE_ENV_REF.fullmatch(unq))
+        return unq[0] == '"' and bool(PURE_ENV_REF.fullmatch(inner) or re.fullmatch(ENV_REF, inner))
+    return bool(PURE_ENV_REF.fullmatch(unq) or re.fullmatch(ENV_REF, unq))
 
 DOCKER_ENV_LINE = re.compile(
     r'(?:^|(?<=[\r\n])|(?<=")|(?<=\\n))[-+ \t]*+ENV[ \t]++(?P<var>[A-Z][A-Z0-9_]{0,63})[ \t]++'
@@ -313,7 +317,7 @@ def split_key(key):
 ENV_NAME = r"""[ \t]*+(?:'[A-Za-z0-9_]++'|\\*+"[A-Za-z0-9_]++\\*+")[ \t]*+"""
 SAFE_VALUE = re.compile(
     rf'(?:os\.getenv\({ENV_NAME}\)|os\.environ\[{ENV_NAME}\]|'
-    r'process\.env\.[A-Za-z0-9_]++|\$\{[A-Za-z0-9_]++\}|'
+    rf'process\.env\.[A-Za-z0-9_]++|{ENV_REF}|'
     r"""''|\[\]|(?P<quote>\\*+")(?P=quote))[ \t]*+"""
     r'(?=\Z|[\r\n,}\]#]|//|\\++[rn]|\\*+"[,}\]])')
 TOKEN = re.compile(
@@ -322,7 +326,50 @@ TOKEN = re.compile(
     r'(?:sk-|gh[pousr]_|github_pat_|AIza|AKIA|xox[baprs]-)[A-Za-z0-9_-]{12,}|'
     r'\bnpm_[A-Za-z0-9]{20,}',re.I)
 DSN = re.compile(r'://[^\s:/@]*+:[^\s/@]++@|https?://[^\s/"\'@]++@',re.I)
+# The start of a control character range in a regex, [\u0000-\u001f], is not a NUL in the data.
+CONTROL_RANGE = re.compile(r'(?<=\[)\\u0000(?=-\\+u00[01][0-9a-fA-F])')
 ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/])')
+
+# Whole interpolations: {token}, ${accessToken}, {parsed.password}, {reg['access_token']}.
+INTERPOLATION = r"""\$?\{(?P<name>[A-Za-z_][A-Za-z_.]{0,60}(?:\[\\*+["'][a-z_]{1,40}\\*+["']\])?)\}"""
+VALUE_END = r"""(?=[\s"'`\\,;)|\]]|$)"""
+BEARER_PLACEHOLDER = re.compile(
+    rf'bearer\s+(?:{INTERPOLATION}{VALUE_END}|<(?P<slot>[A-Za-z_-]{{1,40}})>{VALUE_END}|'
+    # Prose about the scheme. A word followed by a space could still introduce a value.
+    r"""(?:clients?|tokens?|auth|headers?|jwt|scheme)(?=[`"'),;.](?:[\s`"'),;.]|$)))""",re.I)
+LOOPBACK = re.compile(
+    r"""(?:localhost|127\.0\.0\.1|\[::1\])(?::(?:\d{1,5}|\{[a-z_.]{1,40}\}))?(?=[/\s"'`\\,;)]|$)""")
+
+def slot_ok(name):
+    """<access_token> or {raw_token}: every part names a placeholder, so it is not a value in brackets."""
+    parts=segments(name)
+    return bool(parts) and bool(re.fullmatch(r'[A-Za-z_-]+',name)) and set(parts)<=SLOT_PARTS
+
+def fake_login(user,password):
+    """shopuser:shopuser_dev_password. Plain words that say it is not a real credential."""
+    if not re.fullmatch(r'[a-z][a-z_-]{0,31}',user) or not plain(user) or len(password)>48: return False
+    if not re.fullmatch(r'[a-z]+(?:[_-][a-z]+)*',password): return False
+    parts=set(re.split('[_-]',password))
+    return bool(parts&DEV_PARTS) and parts<=DEV_PARTS|set(re.split('[_-]',user))
+
+def has_dsn(view):
+    """A URL with a credential. An interpolated password carries none, and neither does
+    a development password for a database on this machine."""
+    for m in DSN.finditer(view):
+        user,sep,password=m[0].partition('://')[2][:-1].partition(':')
+        if not sep: return True
+        hole=re.fullmatch(INTERPOLATION,password)
+        if hole and plain(hole['name']):
+            name=re.fullmatch(INTERPOLATION,user)
+            if plain(name['name'] if name else user): continue
+        if not (fake_login(user,password) and LOOPBACK.match(view,m.end())): return True
+    return False
+
+def has_token(view):
+    for m in TOKEN.finditer(view):
+        hole=BEARER_PLACEHOLDER.match(view,m.start())
+        if not hole or hole['name'] and not plain(hole['name']) or hole['slot'] and not slot_ok(hole['slot']): return True
+    return False
 
 def safe_name(part,*,is_dir=False,allow_env_example=False):
     if allow_env_example and part=='.env.example':
@@ -470,15 +517,37 @@ SAFE_LITERAL=re.compile(
     r'\*{3,}|[\[<(]?redacted[\])>]?',re.I)
 # Names of tokens and cookies, such as "access_token". Every part must come from here.
 NAME_PARTS=frozenset('access auth refresh session csrf xsrf share user bearer jwt id token tokens cookie cookies key name header app storage'.split())
-FAKE_PARTS=frozenset('test tests testing fake dummy mock example placeholder password passwd secret changeme wrong invalid expired bogus foo bar demo stub fixture'.split())
+FAKE_PARTS=frozenset('test tests testing fake dummy mock example placeholder password passwd secret changeme wrong invalid expired bogus foo bar demo stub fixture tok'.split())
+DEV_PARTS=frozenset('dev development local localhost ci test testing fake dummy example placeholder password changeme'.split())
+SLOT_PARTS=NAME_PARTS|frozenset('raw your new old the reset api secret password placeholder example value signed opaque'.split())
+# Published Cloudflare Turnstile keys for tests: 1x00000000000000000000AA.
+PUBLIC_TEST_KEY=re.compile(r'[123]x0{20,32}[A-F]{2}')
+# The template of a document.cookie assignment: interpolations and attributes, no literal value.
+COOKIE_TEMPLATE=re.compile(
+    r'(?P<cookie>\$\{[A-Za-z_.]{1,60}\}|[a-z_]{1,40})=(?:\$\{[A-Za-z_.()]{1,60}\})?'
+    r'(?:; ?(?:Path=/|Max-Age=\d{1,9}|SameSite=(?:Lax|Strict|None)|Secure|HttpOnly))*+(?:\$\{[A-Za-z_]{1,40}\})?')
+# A value in prose, up to the closing mark: token=..., token={raw_token}, token=<raw>, token = None.
+DOC_VALUE=re.compile(
+    r'''(?:\.{3}|…|[{<](?P<slot>[A-Za-z_-]{1,40})[}>]|'''
+    r'''(?P<quote>["'])(?:include|omit|same-origin)(?P=quote)|None|null|true|false)'''
+    r'''(?=[`"')\]},;.]+(?:\s|$)|[ \t]*$)''',re.M)
+# Cookie: app_locale=vi. A locale or a flag, and nothing after it on the header line.
+DOC_COOKIE=re.compile(r'cookie: [a-z_]{1,40}=(?:[a-z]{2}(?:-[A-Za-z]{2,4})?|[01])(?=[`"\']|[ \t]*$)',re.I|re.M)
+# A table of design tokens: names, #RRGGBB colours, brackets and comments only.
+COLOUR_TABLE=re.compile(
+    r'''(?:[\w\[\], ]{1,80}=\s*)?+\{(?:\s|[{}(),]|["'][a-z_]{1,20}["']\s*:|["']#[0-9a-fA-F]{6}["']|\#(?![0-9a-fA-F]{6})[^\n]*+)*+''')
+FIELD_LIST=re.compile(r'_?(?:FORBIDDEN|ALLOWED|REQUIRED|OPTIONAL|EXPECTED|KNOWN|IGNORED)_')
 # Fields that hold the value of the object they sit in: password: {default: "..."}.
 VALUE_FIELD=re.compile(r'val|default|inner|raw|data|content|pass|pwd|pin|phrase|hash|salt|sign|auth',re.I)
 LOOKUP=re.compile(r'(?:get|has|t|i18n|env|environ|getenv|get_env|env_var|var|getItem|header|headers|cookies|params|query|body|args|searchParams|watch)$|\w*(?:Header|Param|Cookie|Env)$')
 
 def literal_ok(body,label,test,lookup=False,prop=False):
     """body is the text between the quotes. False means it may be a credential."""
-    if not body: return True
+    if not body or PUBLIC_TEST_KEY.fullmatch(body): return True
     if '\\' in body: return False
+    if label=='cookie':
+        template=COOKIE_TEMPLATE.fullmatch(body)
+        if template and plain(template['cookie'].strip('${}')): return True
     # Interpolated names carry no literal. Whatever is left is judged as usual.
     rest=re.sub(r'''\$?\{((?:[\w.$?!()\[\]:, |&+*/-]|""|'')*)\}''',lambda m:' ' if plain(m[1]) else m[0],body)
     if not re.search(r'\w',rest): return len(rest.strip())<=3 or not re.search(r'[^\s:/.,_|=&?#-]',rest)
@@ -623,9 +692,48 @@ def prose_ok(line,label):
     return (sentence and
             all(re.fullmatch(r"""[("'`]*[^\W\d_]+(?:['’/-][^\W\d_]+)*[)"'`.,:;!?]*|-|\*/""",w) and wordy(w) for w in words))
 
+def doc_ok(view,m):
+    """The label at m introduces a placeholder or a fixed word, as documentation does."""
+    value=DOC_VALUE.match(view,m.end())
+    if value: return not value['slot'] or slot_ok(value['slot'])
+    if view[m.end():m.end()+1]=='`' and m[0][-1] in ':=':  # `#token=` closes a code span.
+        begin=view.rfind('\n',0,m.start())+1
+        return m.end()-begin<4000 and view.count('`',begin,m.end())%2==1
+    return bool(DOC_COOKIE.match(view,m.start()))
+
+def doc_labels(view): return {m.start() for m in LABEL.finditer(view) if doc_ok(view,m)}
+
+LOCALE=r'[a-z]{2}(?:-[A-Za-z]{2,4})?'
+MESSAGES_PATH=re.compile(rf'(?:^|/)(?:messages|locales|i18n)/{LOCALE}(?:/[\w-]+)?\.json$')
+def is_messages(path): return isinstance(path,str) and bool(MESSAGES_PATH.search(path))
+
+def ui_text(body):
+    """Text shown to people: accented, or several words, or just the name of the field."""
+    if re.search(r'[=@$^*\\`|]',body): return False
+    if not all(w.isdigit() and len(w)<=4 or not re.search(r'\d',w) and wordy(w)
+               for w in re.findall('[A-Za-z0-9]+',body)): return False
+    return (any(ord(c)>127 and c.isalpha() for c in body) or sum(bool(re.search('[A-Za-z]',w)) for w in body.split())>1
+            or bool(LABEL_WORD.fullmatch(body)))
+
+def message_labels(view):
+    """Labels that are keys of a translation catalog. One value that is not text denies them all."""
+    try: root=json.loads(view,object_pairs_hook=pairs)
+    except (ValueError,Fail,RecursionError): return set()
+    todo=[(root,False)]
+    while todo:
+        node,named=todo.pop()
+        if isinstance(node,dict):
+            todo+=[(v,named or bool(LABEL.search(k+'":'))) for k,v in node.items()]
+        elif isinstance(node,list): todo+=[(v,named) for v in node]
+        elif named and not (isinstance(node,str) and ui_text(node)): return set()
+    return {m.start() for m in LABEL.finditer(view)
+            if re.search(r'"\s*:\s*$',m[0]) and view[m.end():m.end()+1] in ('"','{')}
+
 def code_labels(view,path):
     """Offsets of labels in source code whose value cannot be a literal credential."""
     ext=os.path.splitext(path)[1].lower()
+    if ext=='.md': return doc_labels(view)
+    if is_messages(path): return message_labels(view)
     if not is_source(path): return set()
     spans=[(m.start(),m.end(),m['comment'] is not None) for m in lexers(ext)[0].finditer(view)]
     starts=[s[0] for s in spans]
@@ -633,22 +741,41 @@ def code_labels(view,path):
     inline=view.find('#[cfg(test)]') if ext=='.rs' else -1
     allowed=set()
     budget=[300000]  # Tokens for the whole text. When spent, the remaining labels stay denied.
+    def named_key(at,value,label):
+        """A storage key, or a list of field names, follows the rules of a bare key."""
+        owner=re.search(r'[A-Z_]*$',view[max(0,at-60):at])[0]
+        if label=='_keys': return bool(FIELD_LIST.match(owner))
+        return (label=='_key' and re.search(r'(?:^|_)(?:STORAGE|CACHE|QUERY)$',owner) and 'AZURE' not in owner
+                and bool(re.compile(r"""(["'])[a-z]+(?:[_.:-][a-z]+)+\1""").match(view,value)))
+    def colours(value):
+        table=COLOUR_TABLE.match(view,value)
+        if not table or table[0].count('{')!=table[0].count('}'): return False
+        if table.end()<len(view) and not re.search(r'\}[;,]?[ \t]*\n\s*$',table[0]): return False
+        return all(map(quiet,re.findall(r'(?<!["\'])#[^\n]*',table[0])))
+    def dev_login(value):
+        """"shop" + ":" + "shop_dev_password" in a test, as a whole line."""
+        parts=re.compile(r'"[^"\\\n]*"(?: \+ "[^"\\\n]*")*(?=[ \t]*(?:\n|$))').match(view,value)
+        return bool(parts) and fake_login(*''.join(re.findall('"([^"]*)"',parts[0])).partition(':')[::2])
     def judge(m):
         at,value=m.start(),m.end()
         label=LABEL_WORD.match(view,at)
         name,label=label.end(),label[0].lower()
         fixture=test or 0<=inline<at
+        if named_key(at,value,label): label='key'
         if '\n' in view[name:value]:  # case "token": and for token in tokens: open a block.
             line=view[view.rfind('\n',0,at)+1:at]
             if (re.match(r'[ \t]*(?:for|if|elif|while|with)\b' if ext=='.py' else r'[ \t]*case[ \t]+["\'`\w.-]*$',line)
                 and view[name:value].strip(' \t\r\n"\'`')==':'): return True
+            if ext=='.py' and re.match(r'[ \t]*class[ \t]+\w*$',line) and view[name:value].strip()==':': return True
         i=bisect.bisect_right(starts,at)-1
         if i<0 or at>=spans[i][1]:
             # Not an identifier: ACCESS-KEY: value, X-Token: value.
             if re.search(r'[ -]',label) or re.search(r'\w-\w*$',view[max(0,at-40):at]) and view[value]!='{': return False
+            if label=='tokens' and colours(value) or fixture and dev_login(value): return True
             return value_ok(view,value,label,ext,fixture,budget)
         _,end,comment=spans[i]
         close=end if comment else end-1
+        if value<close and doc_ok(view,m): return True
         if comment: return value<close and prose_ok(re.split(r'\n|\*/',view[value:close],maxsplit=1)[0],label)
         if not view[name:close].strip(): return value>end and value_ok(view,value,label,ext,fixture,budget)  # A quoted key.
         if value>close: return False
@@ -658,6 +785,7 @@ def code_labels(view,path):
             after=view[tail.end():tail.end()+1]
             return (after in ('',*',;)]}:') or '\n' in tail[0] and after not in tuple('+%."\'`\\|&?/#')
                     or value_ok(view,end,label,ext,fixture,budget))
+        if label=='tokens' and re.match(r'\d{1,9}[,}]',rest): return True  # A usage count in a JSON string.
         hole=PLACEHOLDER.match(rest)
         if hole:
             if hole['name']: return plain(hole['name']) and not re.fullmatch(r'[a-z]+\d+',hole['name'])
@@ -743,7 +871,7 @@ def max_source_bytes(path=None):
     return LOCKFILE_MAX_BYTES if is_package_lock(path) else MAX_SOURCE_BYTES
 
 def is_cleared_path(path):
-    return is_source(path) or is_dockerfile(path) or is_compose(path) or is_package_lock(path)
+    return is_source(path) or path.lower().endswith('.md') or is_messages(path) or is_dockerfile(path) or is_compose(path) or is_package_lock(path)
 
 ENV_PUBLIC_NUM = re.compile(r'^-?\d{1,8}(?:\.\d{1,4})?(?:ms|s|m|h|d|kb|mb|gb|k|M|G)?$')
 ENV_PUBLIC_HOST = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$|^localhost(?::\d{1,5})?$')
@@ -1207,8 +1335,8 @@ def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=T
     for layer in range(5):
         if '\0' in view: raise SensitiveData('NUL',layer)
         if key and key in view: raise SensitiveData('SESSION_KEY',layer)
-        if DSN.search(view): raise SensitiveData('DSN',layer)
-        if TOKEN.search(view): raise SensitiveData('TOKEN',layer)
+        if has_dsn(view): raise SensitiveData('DSN',layer)
+        if has_token(view): raise SensitiveData('TOKEN',layer)
         if key and split_key(key).search(view): raise SensitiveData('SESSION_KEY',layer)
         if TOKEN_PREFIX.search(view) and SPLIT_TOKEN.search(JOIN.sub('',view)): raise SensitiveData('SPLIT',layer)
         for dm in DOCKER_ENV_LINE.finditer(view):
@@ -1230,6 +1358,11 @@ def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=T
                                for m in pattern.finditer(masked)}
                 if match.start() in rust_keys: continue
             if match.start() and QUOTED_LABEL.match(masked,match.start()-1): continue
+            # The name inside ${API_TOKEN:-} is not a label of its own.
+            ref=masked.rfind('${',max(0,match.start()-64),match.start())
+            if ref>=0:
+                ref=ENV_REF_AT.match(masked,ref)
+                if ref and ref.end()>=match.end(): continue
             start=match.end()
             if start>=len(masked): continue
             if accepted is not None and layer==0 and match.start() in accepted: continue
@@ -1246,6 +1379,7 @@ def check_text(text,key=None,*,implementation=False,path=None,code=None,labels=T
         if '\\' not in view or not ESCAPE.search(view): break
         if layer==4: raise SensitiveData('ESCAPE_DEPTH',layer)
         if accepted: masked=LABEL.sub(lambda m:'x'*(m.end()-m.start()) if m.start() in accepted else m[0],masked)
+        view,masked=(CONTROL_RANGE.sub(' ',v) for v in (view,masked))
         view,masked=(ESCAPE.sub(lambda m:chr(int(m[0][2:],16)) if len(m[0])==6 else m[0][1],v) for v in (view,masked))
     return text
 
@@ -1276,14 +1410,28 @@ def screen(value,key,cleared):
     check_values(value,key,labels=False)
     check_values(without_cleared(value,cleared),key)
 
+# Next.js route segments: [locale], [...rest], [[...slug]] and the page file [id].tsx.
+ROUTE_SEGMENT=re.compile(r'(?:\[(?:\.\.\.)?(?P<a>[A-Za-z][\w-]{0,40})\]|\[\[\.\.\.(?P<b>[A-Za-z][\w-]{0,40})\]\])(?:\.[jt]sx?)?',re.A)
+
 def check_path(path, allow_root=False, file=False, maybe_file=False):
     if not isinstance(path,str) or not path or len(path.encode('utf-8','surrogatepass'))>512: raise denied('PATH_POLICY','PATH_SYNTAX')
     if path=='.' and allow_root: return path
-    if path=='.' or path.startswith(('/','-',':','~')) or '\\' in path or re.match(r'^[a-zA-Z]:',path) or any(c in path for c in '*?[]\x00') or any(ord(c)<32 or ord(c)==127 or 0xd800<=ord(c)<=0xdfff for c in path): raise denied('PATH_POLICY','PATH_SYNTAX')
+    if path=='.' or path.startswith(('/','-',':','~')) or '\\' in path or re.match(r'^[a-zA-Z]:',path) or any(c in path for c in '*?\x00') or any(ord(c)<32 or ord(c)==127 or 0xd800<=ord(c)<=0xdfff for c in path): raise denied('PATH_POLICY','PATH_SYNTAX')
     parts=path.split('/')
     for i,part in enumerate(parts):
         if not part or part in ('.','..'): raise denied('PATH_POLICY','PATH_SYNTAX')
         last=i==len(parts)-1
+        if '[' in part or ']' in part:
+            route=ROUTE_SEGMENT.fullmatch(part)
+            if not route: raise denied('PATH_POLICY','PATH_SYNTAX')
+            # [shareToken] names a parameter. Every other sensitive name stays blocked.
+            name=re.sub(r'[_-]?token$','',route['a'] or route['b'],flags=re.I)
+            if name: safe_name(name)
+            continue
+        if part=='auth' and (not last or not file):
+            # Source code about sign-in. Data below it may be a stored session.
+            if file and not is_source(path): raise denied('PATH_POLICY','BLOCKED_NAME')
+            continue
         safe_name(part,is_dir=(not last) or not file,allow_env_example=last and (file or maybe_file) and part=='.env.example')
     # Only HTML templates, never arbitrary Jinja inputs such as deployment configs.
     if file and not (os.path.splitext(path)[1].lower() in ALLOWED

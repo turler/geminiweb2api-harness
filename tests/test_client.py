@@ -1,6 +1,9 @@
 import importlib.util, pathlib, tempfile, os, json, unittest
+from test_review_regressions import fixture_umask
 spec=importlib.util.spec_from_file_location('h',pathlib.Path(__file__).resolve().parents[1]/'harness.py'); h=importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 class Client(unittest.TestCase):
+ def setUp(self):
+  fixture_umask(self)
  def test_matrix(self):
   for m in h.MODELS:
    for e in h.EFFORTS:

@@ -6,11 +6,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from offline import fixture_tmp_owner
+from test_review_regressions import fixture_umask
 
 spec=importlib.util.spec_from_file_location('h3',Path(__file__).resolve().parents[1]/'harness.py')
 h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
 
 class Round3(unittest.TestCase):
+ def setUp(self):
+  fixture_umask(self)
  def test_names_and_content(self):
   for name in ('.netrc.bak.txt','x.envproduction.txt','config2.json','user.config.jsonl.bak.txt','serviceAccounts.yaml'):
    with self.subTest(name=name),self.assertRaises(h.Fail):h.check_path(name,file=True)

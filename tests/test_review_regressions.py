@@ -23,7 +23,14 @@ def choice(calls=None, text=None):
 def call(cid, name, raw):
     return {'id': cid, 'type': 'function', 'function': {'name': name, 'arguments': raw}}
 
+def fixture_umask(case):
+    # The harness refuses group-writable config and output directories. Fixtures
+    # must not inherit that bit from the caller's umask (0002 on Ubuntu logins).
+    case.addCleanup(os.umask,os.umask(0o022))
+
 class ReviewRegressions(unittest.TestCase):
+    def setUp(self):
+        fixture_umask(self)
     def test_b1_output_alias(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)/'root'; root.mkdir(); (root/'sub').mkdir(); (Path(d)/'alias').symlink_to(root)

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 import uuid
-from test_review_regressions import h, MODEL, choice, call
+from test_review_regressions import h, MODEL, choice, call, fixture_umask
 
 FINAL = '# Plan\n## Triển khai\nĐọc a.txt.\n## Kiểm thử\nKiểm tra.\n## Nghiệm thu\nĐạt.'
 CATALOG = {'data':[{'id':MODEL}]}
@@ -75,6 +75,7 @@ def logical(obj):
 
 class Offline(unittest.TestCase):
     def setUp(self):
+        fixture_umask(self)
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base=Path(temp.name)

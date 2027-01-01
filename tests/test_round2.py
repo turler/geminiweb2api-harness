@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from test_review_regressions import fixture_umask
 
 spec = importlib.util.spec_from_file_location('h2', Path(__file__).resolve().parents[1] / 'harness.py')
 h = importlib.util.module_from_spec(spec)
@@ -31,6 +32,7 @@ def snapshot(root):
 
 class Round2(unittest.TestCase):
     def setUp(self):
+        fixture_umask(self)
         self.enterContext(patch.dict(os.environ,HOME=self.enterContext(tempfile.TemporaryDirectory()),
                                       GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null'))
 

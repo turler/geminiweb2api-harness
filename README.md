@@ -96,7 +96,7 @@ For a pool of three available accounts, schedule at most **three concurrent sess
 
 The 2026-12-23 §8.1 suite passed **99/99 tests in three consecutive runs**. See [ASTRA-FIX-REPORT.md](../geminiweb2api-harness-work/ASTRA-FIX-REPORT.md) for the tested revision, per-finding evidence and limitations. The CLI does not run this gate automatically. Live Neon/Astra evaluation is still pending. Wait for owner authorization before running against the service.
 
-Tests use disposable checkouts, synthetic credentials and fake HTTP. Run them with `umask 0022` or stricter so the temporary output and API configuration directories pass the permission checks. The slow-drip test streams HTTP through an ephemeral loopback port or a local pipe if binding is denied. Bind-mount cases simulate mountinfo and directory identity at the OS boundary. In restricted sandboxes the fixtures model a root-owned `/tmp` on the root filesystem.
+Tests use disposable checkouts, synthetic credentials and fake HTTP. Fixtures set `umask 0022` themselves, so the result does not depend on the calling shell. The harness still refuses group- or world-writable output and API configuration directories. The slow-drip test streams HTTP through an ephemeral loopback port or a local pipe if binding is denied. Bind-mount cases simulate mountinfo and directory identity at the OS boundary. In restricted sandboxes the fixtures model a root-owned `/tmp` on the root filesystem.
 
 ## Operating constraints
 

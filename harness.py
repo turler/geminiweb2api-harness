@@ -624,6 +624,9 @@ def value_ok(view,start,label,ext,test,budget,arguments=False,cut=False):
         kind,text=words[0]
         if kind=='num': return len(text)<=3 or label=='tokens'
         # hunter2 in misread prose looks like a name. Known names and types may carry digits.
+        # So may a versioned Rust name after a bare key: PosKeyV3, pos_key_v3(&pos).
+        if (kind=='word' and ext=='.rs' and label=='key'
+            and re.fullmatch(r'(?:[A-Z][a-z]+)+V\d{1,2}|(?:[a-z]+_)+v\d{1,2}',text)): return True
         return kind!='word' or not re.search(r'\d',text) or bool(
             LABEL_WORD.search(text) or re.fullmatch(r'[iuf](?:8|16|32|64|128)|U?[iI]nt\d+(?:Array)?',text))
     for count,m in enumerate(lexers(ext)[1].finditer(view,start)):

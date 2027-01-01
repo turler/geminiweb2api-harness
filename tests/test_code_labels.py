@@ -36,6 +36,9 @@ ALLOW = {
     'src/a.py': ['items.sort(key=lambda p: p.id)', 'token: Optional[str] = None', 'token = f"{prefix}:{user.id}"',
                  'if password == expected:\n    run("x")', '"""Args:\n    token: The API token to verify.\n"""'],
     'src/a.rs': ["token: &'a str,", 'assert!(text.contains("password:"));', 'println!("token: {}", token);',
+                 # Versioned types and calls after a bare key.
+                 'struct Acct {\n    key: PosKeyV3,\n    fee: f64,\n}', 'key: pos_key_v3(&tr.pos),',
+                 'let key = pos_key_v3(pos);', 'key: SymV12,',
                  'fn f(token: String) {}', 'let key: [u8; 32] = derive(&seed);',
                  '#[cfg(test)]\nmod t { fn a() { let token = "fake-token"; } }'],
     'src/a.go': ['token := r.Header.Get("X-Token")', 'Password: req.Password,'],
@@ -75,7 +78,10 @@ DENY = {
     'src/a.py': ['password: str = "hunter2"', '# password: hunter', 'password = """hunter2"""', 'password = rb"hunter2"',
                  'dict(password="a"\n "hunter2")', 'token = os.getenv("X", "hunter2")', '"password: {}".format("hunter2")',
                  'return"x"; password = "hunter2"', '"""\npassword: hunter\n"""'],
-    'src/a.rs': ['let token = if a { "hunter2" } else { "x" };', 'let token = r#"hunter2"#;',
+    'src/a.rs': ['key: hunter2,', 'let key = hunter2;', 'password: hunter_v3,', 'token: HunterV3,', 'key: "hunter_v3x9"',
+                 'key: PosKeyV345,', 'key: Xk9mQ2vL8V3,', 'key: PosKeyV3::new("hunter2"),', 'key: pos_key_v3("hunter2"),',
+                 'key: PosKeyV3, // was ' + HEX, '// key: hunter_v3',
+                 'let token = if a { "hunter2" } else { "x" };', 'let token = r#"hunter2"#;',
                  'token: Secret { inner: "hunter2" },', 'let s = "\npassword: hunter\n";',
                  'let q = \'"\'; let password = "hunter2";', 'let token = env.unwrap_or("hunter");'],
     'src/a.go': ['token := []string{"hunter2"}', 'token := `hunter2`'],
@@ -192,6 +198,17 @@ class CodeEgress(Offline):
                 '   promotionCode: z.string().optional(),\n')
         self.observe([batch(tool()), choice(text=diff)], 'DONE', 2, mode='implement')
         self.assertEqual(self.plan.read_text(), diff)
+
+    def test_rust_diff_with_versioned_key_names(self):
+        head = ('diff --git a/src/money.rs b/src/money.rs\n--- a/src/money.rs\n+++ b/src/money.rs\n'
+                '@@ -1,3 +1,5 @@\n struct Acct {\n')
+        diff = head + '     key: PosKeyV3,\n+    key: pos_key_v3(&tr.pos),\n+    fee: f64,\n }\n'
+        self.observe([batch(tool()), choice(text=diff)], 'DONE', 2, mode='implement')
+        self.assertEqual(self.plan.read_text(), diff)
+        for line in (f'let key = "{self.bait()}";', f'key: pos_key_v3("{self.bait()}"),', f'// key: {self.bait()}'):
+            with self.subTest(line=line):
+                bad = head + f'     key: PosKeyV3,\n+    {line}\n+    fee: f64,\n }}\n'
+                self.observe([batch(tool()), choice(text=bad)], 'SENSITIVE_DATA', 2, mode='implement')
 
     def test_finals_with_literals_stay_blocked(self):
         bait = self.bait()

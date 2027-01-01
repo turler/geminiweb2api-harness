@@ -9,6 +9,7 @@ import errno
 import functools
 import hashlib
 import http.client
+import itertools
 import json
 import math
 import os
@@ -517,7 +518,12 @@ SAFE_LITERAL=re.compile(
     r'\*{3,}|[\[<(]?redacted[\])>]?',re.I)
 # Names of tokens and cookies, such as "access_token". Every part must come from here.
 NAME_PARTS=frozenset('access auth refresh session csrf xsrf share user bearer jwt id token tokens cookie cookies key name header app storage'.split())
-FAKE_PARTS=frozenset('test tests testing fake dummy mock example placeholder password passwd secret changeme wrong invalid expired bogus foo bar demo stub fixture tok'.split())
+FAKE_PARTS=frozenset('test tests testing fake dummy mock example placeholder password passwd secret changeme wrong invalid expired bogus foo bar demo stub fixture tok synthetic rogue'.split())
+# In a test, a value made of words and short numbers that calls itself a token: guest-ok-token, csrf-123.
+TOKEN_NOUNS=frozenset('token tok cookie csrf jwt access refresh'.split())
+# Names of fields, as listed by code that filters or redacts them.
+FIELD_NAMES=NAME_PARTS|frozenset('password passwd secret credential credentials client api new old current confirm raw'.split())
+TEST_COOKIE=re.compile(r'[a-z_]{1,40}=(?P<value>[^;=\s]{1,40})(?:; ?(?:Path=/|Max-Age=\d{1,9}|SameSite=(?:Lax|Strict|None)|Secure|HttpOnly))*+',re.I)
 DEV_PARTS=frozenset('dev development local localhost ci test testing fake dummy example placeholder password changeme'.split())
 SLOT_PARTS=NAME_PARTS|frozenset('raw your new old the reset api secret password placeholder example value signed opaque'.split())
 # Published Cloudflare Turnstile keys for tests: 1x00000000000000000000AA.
@@ -526,6 +532,11 @@ PUBLIC_TEST_KEY=re.compile(r'[123]x0{20,32}[A-F]{2}')
 COOKIE_TEMPLATE=re.compile(
     r'(?P<cookie>\$\{[A-Za-z_.]{1,60}\}|[a-z_]{1,40})=(?:\$\{[A-Za-z_.()]{1,60}\})?'
     r'(?:; ?(?:Path=/|Max-Age=\d{1,9}|SameSite=(?:Lax|Strict|None)|Secure|HttpOnly))*+(?:\$\{[A-Za-z_]{1,40}\})?')
+# Documentation that names a parameter and gives no value: "strips #token= / ?token= from the URL".
+DOC_PARAM=re.compile(r'[#?&][a-z_]{0,40}=(?:\.(?=["\'\s]|$)|[ \t]+(?:/|(?:or|and|via|in|from|to|fragment|hash|param|parameter|query)\b))',re.I|re.M)
+# max_tokens=2000 and output_tokens=MAX_OUTPUT_TOKENS are counts.
+DOC_COUNT=re.compile(r'`{0,2}(?:\d{1,7}|(?P<name>[A-Za-z_]{1,60}))(?=[\s,;)\]}`"\']|\.(?:\s|$)|$)')
+DOC_FIXED=re.compile(r'key=value(?=[\s`"\'&,;)]|\.(?:\s|$)|$)|\w+ => [1-5]\d\d(?![\w.-])')
 # A value in prose, up to the closing mark: token=..., token={raw_token}, token=<raw>, token = None.
 DOC_VALUE=re.compile(
     r'''(?:\.{3}|…|[{<](?P<slot>[A-Za-z_-]{1,40})[}>]|'''
@@ -536,7 +547,12 @@ DOC_COOKIE=re.compile(r'cookie: [a-z_]{1,40}=(?:[a-z]{2}(?:-[A-Za-z]{2,4})?|[01]
 # A table of design tokens: names, #RRGGBB colours, brackets and comments only.
 COLOUR_TABLE=re.compile(
     r'''(?:[\w\[\], ]{1,80}=\s*)?+\{(?:\s|[{}(),]|["'][a-z_]{1,20}["']\s*:|["']#[0-9a-fA-F]{6}["']|\#(?![0-9a-fA-F]{6})[^\n]*+)*+''')
-FIELD_LIST=re.compile(r'_?(?:FORBIDDEN|ALLOWED|REQUIRED|OPTIONAL|EXPECTED|KNOWN|IGNORED)_')
+FIELD_LIST=re.compile(r'_?(?:FORBIDDEN|ALLOWED|REQUIRED|OPTIONAL|EXPECTED|KNOWN|IGNORED)_|'
+                      r'(?:\w*_)?(?:SENSITIVE|FILTERED|SAFE|CONTEXT|STRIP|PII|METADATA|ENV|SECTION|TOPIC|LAYER|FILTER|ERROR|CODE)$')
+# Constants that hold real keys, whatever else their name says.
+KEY_OWNER=re.compile(r'(?:^|_)(?:API|SECRET|ACCESS|PRIVATE|SIGNING|AUTH|SERVICE|AZURE|AWS|GCP|ENCRYPTION|MASTER|ADMIN)(?:_|$)')
+# Arguments that hold text for people: Field(description="...").
+DESCRIBE=frozenset('description help comment'.split())
 # Fields that hold the value of the object they sit in: password: {default: "..."}.
 VALUE_FIELD=re.compile(r'val|default|inner|raw|data|content|pass|pwd|pin|phrase|hash|salt|sign|auth',re.I)
 LOOKUP=re.compile(r'(?:get|has|t|i18n|env|environ|getenv|get_env|env_var|var|getItem|header|headers|cookies|params|query|body|args|searchParams|watch)$|\w*(?:Header|Param|Cookie|Env)$')
@@ -544,10 +560,15 @@ LOOKUP=re.compile(r'(?:get|has|t|i18n|env|environ|getenv|get_env|env_var|var|get
 def literal_ok(body,label,test,lookup=False,prop=False):
     """body is the text between the quotes. False means it may be a credential."""
     if not body or PUBLIC_TEST_KEY.fullmatch(body): return True
+    if label=='tokens' and re.fullmatch(r'\d{1,7}',body): return True
+    if label=='key': body=re.sub(r'(?<=[a-z])_v\d$','',body)
     if '\\' in body: return False
+    if test and len(body)<=2 and body.isalnum(): return True
     if label=='cookie':
         template=COOKIE_TEMPLATE.fullmatch(body)
         if template and plain(template['cookie'].strip('${}')): return True
+        pair=TEST_COOKIE.fullmatch(body) if test else None
+        if pair and literal_ok(pair['value'],'token',True): return True
     # Interpolated names carry no literal. Whatever is left is judged as usual.
     rest=re.sub(r'''\$?\{((?:[\w.$?!()\[\]:, |&+*/-]|""|'')*)\}''',lambda m:' ' if plain(m[1]) else m[0],body)
     if not re.search(r'\w',rest): return len(rest.strip())<=3 or not re.search(r'[^\s:/.,_|=&?#-]',rest)
@@ -556,16 +577,18 @@ def literal_ok(body,label,test,lookup=False,prop=False):
     parts=segments(rest)
     # snake, kebab, camelCase or CAPS, each part pronounceable or short. Random letters rarely are.
     name=(all(re.fullmatch(r'(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]+)?',w) for w in re.split(r'[ ._:/-]',rest))
-          and all(len(p)<4 or re.search('[aeiouy]',p) for p in parts))
+          and all(len(p)<4 or p in NAME_PARTS or re.search('[aeiouy]',p) for p in parts))
     if name and set(parts)<=NAME_PARTS and body!=body.upper() and not re.search('pass|secret|cred',label,re.I): return True
     bare=name and ' ' not in rest.strip() and not re.search('[A-Z]{16}',body)
     if bare and (lookup or prop): return True
     if bare and label=='key' and not re.search('secret|passw|cred|token',body,re.I): return True
-    if label=='key' and body=='password': return True  # A form field name.
+    if label=='key' and name and ' ' not in body and set(parts)<=FIELD_NAMES: return True  # A form field name.
     # Interface text: letters only, and either accented or naming its own field.
     if (re.fullmatch(r"(?:[^\W\d_]|[ .,!?'’…:()/-])+(?:(?<=[ (])\d{1,2}(?=[ .,)]|$)(?:[^\W\d_]|[ .,!?'’…:()/-])*)?",body)
         and (not body.isascii() or LABEL_WORD.search(body) and (' ' in body.strip() or body.istitle()))): return True
     chunks=re.split(r'[ ._-]+',body)
+    if (test and len(body)<=40 and set(parts)&TOKEN_NOUNS and not re.search('pass|pwd|secret|cred',label,re.I)
+        and all(re.fullmatch(r'[a-z]{1,12}|\d{1,4}',c) for c in chunks)): return True
     return bool(test and len(body)<=40 and set(parts)&FAKE_PARTS
                 and all(re.fullmatch(r'[A-Za-z]{1,12}\d{0,4}|\d{1,4}',c) for c in chunks))
 
@@ -586,8 +609,9 @@ BLOCKS=frozenset('if else match when switch unsafe loop try func fn function cla
 CONTINUES=frozenset(('+','|','||','&&','&','?','??',':','.','%','=','==','===','::','->','=>','*'))
 CLOSING={')':'(',']':'[','}':'{'}
 
-def value_ok(view,start,label,ext,test,budget,arguments=False):
-    """Walk the expression at start. True when no part of it can be a literal credential."""
+def value_ok(view,start,label,ext,test,budget,arguments=False,cut=False):
+    """Walk the expression at start. True when no part of it can be a literal credential.
+    cut: the text is a fragment, so brackets may still be open where it ends."""
     stack=[]            # (bracket, word before it)
     words=[]            # operands seen at depth 0, for the single-operand rule
     prev=before=None    # last two significant tokens as (kind, text, end)
@@ -633,6 +657,9 @@ def value_ok(view,start,label,ext,test,budget,arguments=False):
         elif kind=='str':
             opened=prev is not None and stack and prev[1] in '(['
             lookup=bool(opened and stack[-1][1] and LOOKUP.match(stack[-1][1]))
+            # body["code"] names a field. ["code"] alone would be a list of values.
+            lookup=lookup or bool(opened and prev[1]=='[' and before and before[2]==prev[2]-1 and view[m.end():m.end()+1]==']'
+                                  and (before[0]=='word' and before[1] not in KEYWORDS or before[1] in (')',']')))
             compared=prev and prev[1] in ('==','===','!=','!==')
             # sign({role: "admin"}) or mode === "dev". A plain map such as {alice: "..."} may hold credentials.
             prop=bool((prev and prev[1] in (':','=') and any(b=='(' for b,_ in stack) or compared)
@@ -642,12 +669,14 @@ def value_ok(view,start,label,ext,test,budget,arguments=False):
             # A function is not a value, but what it returns is.
             local=(in_function and prev[1] not in ('return','=>','{','||','??','?')
                    and before[1]!='return' and ordinary(body))
-            if not (local or literal_ok(body,label,test,lookup,prop)
+            described=bool(stack and (stack[-1][1] in DESCRIBE and prev[1]!='=' or prev[1]=='=' and before and before[1] in DESCRIBE)
+                           and any(b=='(' for b,_ in stack) and ui_text(body))
+            if not (local or described or literal_ok(body,label,test,lookup,prop)
                     or re.fullmatch(r'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})',body)): return False
             # "abc123" + "def456": two harmless halves can be one secret.
             if prev and (prev[0]=='str' or prev[1]=='+' and before and before[0]=='str'):
                 joined+=body
-                if not local and not literal_ok(joined,label,test,lookup,prop): return False
+                if not local and not (described and ui_text(joined)) and not literal_ok(joined,label,test,lookup,prop): return False
             else: joined=body
         elif kind=='regex':
             if not re.search(r'\\[wdsSWDb.]|[\[(]',text) or not plain(re.sub(r'[^\w]',' ',text)): return False
@@ -656,7 +685,9 @@ def value_ok(view,start,label,ext,test,budget,arguments=False):
             if (text=='{' and not stack and operand and prev[2]!=m.start() and not prev[1][:1].isupper()
                 and not seen&BLOCKS and ext not in ('.java','.kt')): return done()
             if text=='{' and prev and prev[1]=='=>' and not stack and ext in JS_EXT: in_function=True
-            stack.append((text,prev[1] if prev and prev[0]=='word' else None))
+            # description=( "..." "..." ) keeps its name for the strings inside.
+            stack.append((text,prev[1] if prev and prev[0]=='word' else
+                          before[1] if text=='(' and prev and prev[1]=='=' and before and before[1] in DESCRIBE else None))
         elif text in CLOSING:
             while stack and stack[-1][0]=='<': stack.pop()
             if not stack: return done()
@@ -674,7 +705,7 @@ def value_ok(view,start,label,ext,test,budget,arguments=False):
             return False
         if not stack and kind in ('word','str','num','regex'): words.append((kind,text))
         before,prev=prev,(kind,text,m.end())
-    return not stack and done()
+    return (cut or not stack) and done()
 
 # A bound parameter or interpolated name inside a string: $1, ?, %s, {}, {token}, ${row.token}.
 PLACEHOLDER=re.compile(
@@ -699,7 +730,42 @@ def doc_ok(view,m):
     if view[m.end():m.end()+1]=='`' and m[0][-1] in ':=':  # `#token=` closes a code span.
         begin=view.rfind('\n',0,m.start())+1
         return m.end()-begin<4000 and view.count('`',begin,m.end())%2==1
-    return bool(DOC_COOKIE.match(view,m.start()))
+    at,line=m.start(),view.rfind('\n',0,m.start())+1
+    if DOC_COOKIE.match(view,at) or DOC_FIXED.match(view,at): return True
+    name=re.compile(r'[#?&][a-z_]{0,40}$',re.I).search(view,max(line,at-41),at)
+    if name and DOC_PARAM.match(view,name.start()): return True
+    if LABEL_WORD.match(view,at)[0].lower()!='tokens': return False
+    count=DOC_COUNT.match(view,m.end())
+    return bool(count) and (not count['name'] or 'tokens' in segments(count['name']) and plain(count['name']))
+
+# A field of some type, a call or an attribute. A single bare word could be the value itself.
+SPEC_CODE=re.compile(r'(?:str|string|int|number|bool|boolean|None|null)\b|[A-Za-z_]\w*[.(\[]')
+SPEC_KEY=re.compile(r'(?:[A-Za-z]|\{[a-z_]{1,40}\})+(?:[.:_](?:[A-Za-z]|\{[a-z_]{1,40}\})+)+(?=[\s,;)`]|\.(?:\s|$)|$)')
+SPEC_FIELD=re.compile(r'"key"[ \t]*:[ \t]*"([^"\\\n]{1,80})"(?=[ \t]*[,}\n]|[ \t]*$)')
+
+def spec_labels(view):
+    """A spec is prose that quotes code. Only documented forms, fenced source and key names pass."""
+    allowed=doc_labels(view)
+    fences=[(m.start(),m.end()) for m in FENCE.finditer(view)]
+    spans=[(m.start(),m.end()) for m in re.finditer(r'`[^`\n]+`',view)]
+    quoted=quoted_code_labels(view)
+    def inside(at,ranges):
+        i=bisect.bisect_right(ranges,(at,len(view)))-1
+        return i>=0 and at<ranges[i][1]
+    for m in LABEL.finditer(view):
+        at=m.start()
+        if at in quoted and (inside(at,fences) or inside(at,spans) and SPEC_CODE.match(view,m.end())): allowed.add(at)
+        if view[at:at+3].lower()!='key' or re.search(r'[\w-][ \t]*$',view[max(0,at-40):at]) and re.search(
+                r'(?:api|secret|private|access|signing|auth|master|service|license)[ \t_-]*$',view[max(0,at-40):at],re.I): continue
+        value=SPEC_KEY.match(view,m.end()) if re.fullmatch(r'key[ \t]*:[ \t]*',m[0],re.I) else None
+        field=SPEC_FIELD.match(view,at-1) if at else None
+        if value and literal_ok(re.sub('[{}]','',value[0]),'key',False) or field and literal_ok(field[1],'key',False): allowed.add(at)
+        line=view[at:].partition('\n')[0] if len(m[0].splitlines())<2 else ''
+        text=line[m.end()-at:]
+        # "cache key: wherever it is built in this file," and  key = version ? `${id}:${version}` : id
+        if text and (':' in m[0] and prose_ok(text,'token') or re.match(r'key = [A-Za-z_]\w*(?:[.(\[]| \? )',line)
+                     and 0 in code_labels(line,'x.ts')): allowed.add(at)
+    return allowed
 
 def doc_labels(view): return {m.start() for m in LABEL.finditer(view) if doc_ok(view,m)}
 
@@ -729,27 +795,57 @@ def message_labels(view):
     return {m.start() for m in LABEL.finditer(view)
             if re.search(r'"\s*:\s*$',m[0]) and view[m.end():m.end()+1] in ('"','{')}
 
-def code_labels(view,path):
+MESSAGE_LINE=re.compile(r'([ \t]*)"((?:[^"\\\n]|\\.)*+)"[ \t]*:[ \t]*(?:(\{)|("(?:[^"\\\n]|\\.)*+"))[ \t]*,?[ \t]*')
+def message_lines(view):
+    """message_labels for a fragment of a catalog, one entry per line."""
+    allowed=set()
+    inside=None  # Indentation of the object whose key is a label.
+    offset=0
+    for line in view.splitlines(keepends=True):
+        m=MESSAGE_LINE.fullmatch(line.rstrip('\r\n'))
+        bare=line.strip()
+        if inside is not None and bare and len(line)-len(line.lstrip())<=inside: inside=None
+        if not m:
+            if inside is not None and bare and bare not in ('}','},'): return set()
+        else:
+            named=bool(LABEL.search(m[2]+'":'))
+            if m[4] and (named or inside is not None):
+                try: text=json.loads(m[4])
+                except ValueError: return set()
+                if not ui_text(text): return set()
+            if m[3] and named and inside is None: inside=len(m[1])
+            if named:
+                allowed|={offset+x.start() for x in LABEL.finditer(line) if x.end()==(m.start(3) if m[3] else m.start(4))}
+        offset+=len(line)
+    return allowed
+
+def code_labels(view,path,cut=False,budget=None):
     """Offsets of labels in source code whose value cannot be a literal credential."""
     ext=os.path.splitext(path)[1].lower()
     if ext=='.md': return doc_labels(view)
-    if is_messages(path): return message_labels(view)
+    if is_messages(path): return message_lines(view) if cut else message_labels(view)
     if not is_source(path): return set()
     spans=[(m.start(),m.end(),m['comment'] is not None) for m in lexers(ext)[0].finditer(view)]
     starts=[s[0] for s in spans]
     test=bool(TEST_PATH.search(path))
     inline=view.find('#[cfg(test)]') if ext=='.rs' else -1
     allowed=set()
-    budget=[300000]  # Tokens for the whole text. When spent, the remaining labels stay denied.
+    budget=budget or [300000]  # Tokens for the whole text. When spent, the remaining labels stay denied.
     def named_key(at,value,label):
         """A storage key, or a list of field names, follows the rules of a bare key."""
         owner=re.search(r'[A-Z_]*$',view[max(0,at-60):at])[0]
-        if label=='_keys': return bool(FIELD_LIST.match(owner))
-        return (label=='_key' and re.search(r'(?:^|_)(?:STORAGE|CACHE|QUERY)$',owner) and 'AZURE' not in owner
-                and bool(re.compile(r"""(["'])[a-z]+(?:[_.:-][a-z]+)+\1""").match(view,value)))
+        if label=='_keys': return bool(FIELD_LIST.match(owner)) and not KEY_OWNER.search(owner)
+        # INVALID_ACCESS_TOKEN: "unauthorized" is an error code.
+        if label.endswith('_token'): return bool(re.search(r'(?:^|_)(?:INVALID|EXPIRED|MISSING)(?:_[A-Z]+)?$',owner))
+        if label!='_key' or KEY_OWNER.search(owner): return False
+        return (owner.endswith('_TO') or bool(re.search(r'(?:^|_)(?:STORAGE|CACHE|QUERY|FEATURE|DRAFT|DEFAULT)$',owner))
+                and bool(re.compile(r"""(?::[ \t]*str[ \t]*=[ \t]*|str[ \t]*=[ \t]*)?(["'])[a-z]+(?:[_.:-][a-z]+)+(?:_v\d)?\1|"""
+                                    r"""tuple\[str, str\] = \(""").match(view,value)))
     def colours(value):
         table=COLOUR_TABLE.match(view,value)
-        if not table or table[0].count('{')!=table[0].count('}'): return False
+        if not table: return False
+        if cut and not view[table.end():].strip(): return all(map(quiet,re.findall(r'(?<!["\'])#[^\n]*',table[0])))
+        if table[0].count('{')!=table[0].count('}'): return False
         if table.end()<len(view) and not re.search(r'\}[;,]?[ \t]*\n\s*$',table[0]): return False
         return all(map(quiet,re.findall(r'(?<!["\'])#[^\n]*',table[0])))
     def dev_login(value):
@@ -772,19 +868,19 @@ def code_labels(view,path):
             # Not an identifier: ACCESS-KEY: value, X-Token: value.
             if re.search(r'[ -]',label) or re.search(r'\w-\w*$',view[max(0,at-40):at]) and view[value]!='{': return False
             if label=='tokens' and colours(value) or fixture and dev_login(value): return True
-            return value_ok(view,value,label,ext,fixture,budget)
+            return value_ok(view,value,label,ext,fixture,budget,cut=cut)
         _,end,comment=spans[i]
         close=end if comment else end-1
         if value<close and doc_ok(view,m): return True
         if comment: return value<close and prose_ok(re.split(r'\n|\*/',view[value:close],maxsplit=1)[0],label)
-        if not view[name:close].strip(): return value>end and value_ok(view,value,label,ext,fixture,budget)  # A quoted key.
+        if not view[name:close].strip(): return value>end and value_ok(view,value,label,ext,fixture,budget,cut=cut)  # A quoted key.
         if value>close: return False
         rest=view[value:close]
         if not rest.strip(' \t\'"'):  # Only the label. The value may be concatenated to it.
             tail=re.compile(r'\s*').match(view,end)
             after=view[tail.end():tail.end()+1]
             return (after in ('',*',;)]}:') or '\n' in tail[0] and after not in tuple('+%."\'`\\|&?/#')
-                    or value_ok(view,end,label,ext,fixture,budget))
+                    or value_ok(view,end,label,ext,fixture,budget,cut=cut))
         if label=='tokens' and re.match(r'\d{1,9}[,}]',rest): return True  # A usage count in a JSON string.
         hole=PLACEHOLDER.match(rest)
         if hole:
@@ -806,30 +902,54 @@ def code_labels(view,path):
 
 def blanked(text): return re.sub(r'[^\n]',' ',text)
 
+def hunk_labels(view,path,budget):
+    """code_labels for the text of one hunk, which may start inside a docstring or block comment."""
+    lead=''
+    if path.lower().endswith('.py') and view.count('"""')%2:
+        before=view[:view.index('"""')]
+        line=before.rpartition('\n')[2].strip()
+        above=before.rpartition('\n')[0].rstrip()
+        # Text before the first quotes, or a lone closing line, ends a docstring opened above the hunk.
+        if line and not re.search(r'[=(,\[{:]$|(?:^|\W)[rbfu]{1,2}$|\breturn$',line) or not line and not above.endswith((':','(','=',',')):
+            if line or not re.match(r'"""[ \t]*\S',view[len(before):]): lead='"""'
+    elif is_source(path) and not path.lower().endswith('.py'):
+        close=view.find('*/')
+        if close>=0 and not 0<=view.find('/*')<close: lead='/*'
+    return {x-len(lead) for x in code_labels(lead+view,path,True,budget)}
+
+HUNK_AT=re.compile(r'@@ -([0-9]{1,9})(?:,([0-9]{1,9}))? \+([0-9]{1,9})(?:,([0-9]{1,9}))? @@')
+
 def diff_labels(view):
-    """code_labels for each code file of a unified diff. Old and new sides are read separately."""
+    """code_labels for each source, Markdown or catalog file of a unified diff. Old and new sides
+    are read separately, and so is each hunk: what follows it in the diff is other code."""
     allowed=set()
+    budget=[300000]
     for section in re.finditer(r'^diff --git .*\n(?:(?!diff --git ).*\n?)*',view,re.M):
         lines=section[0].splitlines(keepends=True)
         path=lines[0].rstrip().rpartition(' b/')[2]
-        if not is_source(path): continue
-        found=[]
-        for drop in '-+':
-            side,hunk=[],False
-            for line in lines:
-                head=HUNK.match(line)
-                hunk=hunk or bool(head)
-                if head: side.append(' '*head.end()+line[head.end():])
-                elif not hunk or line[0] in (drop,'\\'): side.append(blanked(line))
-                else: side.append(' '+line[1:] if line[0] in '-+' else line)
-            found.append(code_labels(''.join(side),path))
-        new,old=found
-        offset=0
+        if not (is_source(path) or is_messages(path) or path.lower().endswith('.md')): continue
+        groups=[]  # (offset, lines) of hunks. Hunks that touch are one text.
+        offset,ends=section.start(),None
         for line in lines:
-            # A context line belongs to both sides, so both must accept it.
-            good=new if line[0]=='+' else old if line[0]=='-' else new&old
-            allowed|={section.start()+x for x in good if offset<=x<offset+len(line)}
+            head=HUNK_AT.match(line)
+            if head:
+                old,new=(int(head[1]),int(head[2] or 1)),(int(head[3]),int(head[4] or 1))
+                if ends is None or not (old[0]<=ends[0] and new[0]<=ends[1]): groups.append((offset+len(line),[]))
+                else: groups[-1][1].append(blanked(line))
+                ends=sum(old),sum(new)
+                # Git cuts the heading, so it is judged alone.
+                allowed|={offset+head.end()+x for x in hunk_labels(line[head.end():],path,budget)}
+            elif groups: groups[-1][1].append(line)
             offset+=len(line)
+        for start,rows in groups:
+            found=[hunk_labels(''.join(row if not row.strip() else ' '+row[1:] if row[0] in (' ',keep) else blanked(row)
+                                       for row in rows),path,budget) for keep in '+-']
+            new,old=found
+            at=list(itertools.accumulate(map(len,rows),initial=0))
+            for x in new|old:
+                # A context line belongs to both sides, so both must accept it.
+                mark=rows[bisect.bisect_right(at,x)-1][0]
+                if (mark=='-' or x in new) and (mark=='+' or x in old): allowed.add(start+x)
     return allowed
 
 FENCE=re.compile(r'^[ \t]*```(\w+)[^\n]*\n(.*?)^[ \t]*```',re.M|re.S)
@@ -1400,7 +1520,7 @@ def without_cleared(value,cleared):
     if isinstance(value,str): return RECORD.sub(record,value)
     if isinstance(value,list): return [without_cleared(v,cleared) for v in value]
     if not isinstance(value,dict): return value
-    return {k:'' if k in ('text','query') and isinstance(v,str) and v in cleared else without_cleared(v,cleared)
+    return {k:'' if k in ('text','query','content') and isinstance(v,str) and v in cleared else without_cleared(v,cleared)
             for k,v in value.items()}
 
 def screen(value,key,cleared):
@@ -1568,7 +1688,7 @@ def read_spec(path,key=None):
                 if len(raw)!=before.st_size or before.st_size!=after.st_size or before.st_mtime_ns!=after.st_mtime_ns: raise Fail('SPEC_INVALID',2)
                 text=raw.decode('utf-8')
                 if not text.strip(): raise Fail('SPEC_INVALID',2)
-                return check_text(text,key)
+                return check_text(text,key,code=spec_labels)
             finally: os.close(leaf)
         finally: os.close(fd)
     except (OSError,UnicodeError,Fail) as e:
@@ -2634,7 +2754,7 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
               upstream_label=None,label_source='unavailable')
         if key is None: key=load_key()
         if spec_text is None: spec_text=read_spec(args.spec,key)
-        check_text(spec_text,key)
+        check_text(spec_text,key,code=spec_labels)
         spec_bytes=len(spec_text.encode())
         mode,contract,spec_text=read_contract(spec_text,getattr(args,'mode',None))
         limits=MODES[mode]
@@ -2651,6 +2771,9 @@ def run_session(args,client=None,key=None,root=None,spec_text=None,log=None,publ
         no_tools=contract.get('tools')=='none'
         system=SYSTEM_EXCERPTS if embedded else no_tool_system(mode) if no_tools else limits.system
         intro=[dict(role='system',content=system),dict(role='user',content='SPEC:\n'+spec_text)]
+        # The request is scanned again without knowing that this part is the spec.
+        try: check_text(intro[1]['content'],key)
+        except SensitiveData: cleared.add(check_text(intro[1]['content'],key,code=spec_labels))
         body=dict(model=args.model,reasoning_effort=args.effort,stream=False)
         if not (embedded or no_tools): body.update(tool_choice='auto',tools=schemas())
         body['messages']=messages
